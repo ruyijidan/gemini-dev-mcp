@@ -499,7 +499,8 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
 }
 
 function sendTurn({ prompt, targetUrl, account, server, attachMention, mode, thinking, approveMode, timeoutSec }) {
-  const effectiveServer = attachMention && !prompt.trim().startsWith("@") ? server : "";
+  const manualNoMcp = /^(Neon|Carbon)$/i.test(mode || "");
+  const effectiveServer = attachMention && !manualNoMcp && !prompt.trim().startsWith("@") ? server : "";
   const cfg = {
     spaceName: SPACE_NAME,
     prompt,
@@ -672,7 +673,8 @@ async function executePrompt(opts, state, rl) {
   const savedUrl = getSavedUrl(state, opts.account);
   const targetUrl = !opts.forceNew && savedUrl ? savedUrl : `https://gemini.google.com/u/${opts.account}/app`;
   const approveMode = opts.alwaysAllow ? "always" : opts.yolo ? "once" : "none";
-  const attachMention = !opts.noMention && Boolean(opts.server);
+  const manualNoMcp = /^(Neon|Carbon)$/i.test(opts.mode || "");
+  const attachMention = !opts.noMention && !manualNoMcp && Boolean(opts.server);
 
   const modelTag = opts.thinking && opts.mode !== "auto" ? `${opts.mode}/${opts.thinking}` : opts.mode;
   process.stderr.write(
@@ -754,6 +756,11 @@ async function main() {
   }
 
   const activeUrl = getSavedUrl(curState, opts.account);
+  let autoPausedMention = false;
+  if (/^(Neon|Carbon)$/i.test(opts.mode || "") && !opts.noMention && opts.server) {
+    opts.noMention = true;
+    autoPausedMention = true;
+  }
   const modelDesc = opts.thinking && opts.mode !== "auto" ? `${opts.mode}/${opts.thinking}` : opts.mode;
   console.log(
     `gdev interactive mode (account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, model: ${modelDesc}, yolo: ${opts.yolo ? "on" : "off"}, chat: ${activeUrl ? "resumed" : "new"})`
@@ -787,10 +794,12 @@ async function main() {
         const val = text.slice("/server".length).trim();
         if (!val || val === "off") {
           opts.noMention = true;
+          autoPausedMention = false;
           console.log("Disabled @server mention.");
         } else {
           opts.server = val;
           opts.noMention = false;
+          autoPausedMention = false;
           console.log(`Using @${opts.server}.`);
         }
         return askNext();
@@ -800,7 +809,7 @@ async function main() {
         const parsed = parseModelCommand(arg, opts.mode, opts.thinking);
         if (parsed.showOnly) {
           console.log(
-            `Current model: ${opts.mode}, thinking: ${opts.thinking || "default"}\n` +
+            `Current model: ${opts.mode}, thinking: ${opts.thinking || "default"}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}\n` +
               `Usage: /model auto | /model helium | /model neon [low|medium|high] | /model carbon [low|medium|high] | /model low|medium|high | /model keep`
           );
           return askNext();
@@ -811,11 +820,21 @@ async function main() {
         }
         opts.mode = parsed.mode;
         opts.thinking = parsed.thinking;
-        console.log(`Model: ${opts.mode}, thinking: ${opts.thinking || "default"}`);
+        let extra = "";
+        if (/^(Neon|Carbon)$/i.test(opts.mode)) {
+          if (!opts.noMention && opts.server) {
+            opts.noMention = true;
+            autoPausedMention = true;
+            extra = ` (已自动暂停 @${opts.server} 走纯深度推理；切回 /model auto 自动恢复工具调用)`;
+          }
+        } else if (opts.mode === "auto" && autoPausedMention) {
+          opts.noMention = false;
+          autoPausedMention = false;
+          extra = opts.server ? ` (已自动恢复 @${opts.server})` : "";
+        }
+        console.log(`Model: ${opts.mode}, thinking: ${opts.thinking || "default"}${extra}`);
         if (parsed.thinkingOnly && opts.mode === "auto") {
           console.log("Note: 'auto' mode hides manual thinking level in Gemini UI; e.g. use '/model carbon high' or '/model neon high'.");
-        } else if (!opts.noMention && opts.server && /^(Neon|Carbon)$/i.test(opts.mode)) {
-          console.log(`Tip: Gemini web may reject @${opts.server} in ${opts.mode} mode. Use '/server off' for pure deep reasoning, and '/model auto' when calling tools.`);
         }
         return askNext();
       }
