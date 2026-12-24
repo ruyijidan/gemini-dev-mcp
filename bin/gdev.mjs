@@ -161,7 +161,7 @@ Interactive REPL commands:
 Environment / ~/.config/gdev/config.env:
   GDEV_SERVER   Default MCP server name (default: MCP_SERVER_NAME from .env or Airlock)
   GDEV_ACCOUNT  Default Google account index (default: 1)
-  GDEV_MODE     Default Gemini model/mode (default: auto; MCP requires Auto/自动)
+  GDEV_MODE     Default Gemini model/mode (default: auto; supports auto / Helium / Neon / Carbon / keep)
   GDEV_THINKING Default thinking level for Neon/Carbon (low | medium | high)
   GDEV_YOLO     Set to 1 to auto-approve tool prompts by default
 `);
@@ -269,12 +269,39 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
   async function findModeButton() {
     return await page.evaluate(() => {
       const names = ["自动", "Auto", "Neon", "Carbon", "Helium", "Fast", "Thinking", "Pro"];
+      const byAria = [...document.querySelectorAll("button")].find(
+        (b) =>
+          /打开模式选择器|mode selector|model selector/i.test(b.getAttribute("aria-label") || "") &&
+          b.getBoundingClientRect().width > 0
+      );
+      if (byAria) {
+        const txt = (byAria.innerText || "").replace(/\s+/g, " ").trim();
+        const hit = names.find((n) => txt === n || txt.startsWith(n + " ")) || txt;
+        return { text: txt, matched: hit, aria: byAria.getAttribute("aria-label") || "" };
+      }
       for (const b of document.querySelectorAll("button")) {
+        if (b.getBoundingClientRect().width <= 0) continue;
         const txt = (b.innerText || "").replace(/\s+/g, " ").trim();
         const hit = names.find((n) => txt === n || txt.startsWith(n + " "));
-        if (hit) return { text: txt, matched: hit };
+        if (hit) return { text: txt, matched: hit, aria: b.getAttribute("aria-label") || "" };
       }
       return null;
+    });
+  }
+
+  async function openModeMenu() {
+    return await page.evaluate(() => {
+      const names = ["自动", "Auto", "Neon", "Carbon", "Helium", "Fast", "Thinking", "Pro"];
+      const btns = [...document.querySelectorAll("button")].filter((b) => b.getBoundingClientRect().width > 0);
+      const target =
+        btns.find((b) => /打开模式选择器|mode selector|model selector/i.test(b.getAttribute("aria-label") || "")) ||
+        btns.find((b) => {
+          const txt = (b.innerText || "").replace(/\s+/g, " ").trim();
+          return names.some((n) => txt === n || txt.startsWith(n + " "));
+        });
+      if (!target) return false;
+      target.click();
+      return true;
     });
   }
 
@@ -288,55 +315,53 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
 
   if (!alreadyMatches) {
     try {
-      await page.click(`loc=role:button[name*="${currentBtn.matched}"]`, { timeout: 2000 });
-      await page.waitForTimeout(500);
-      const switched = await page.evaluate(
-        ({ target, isAuto }) => {
-          const items = [
-            ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item'),
-          ].filter((el) => el.offsetParent !== null);
-          const hit = items.find((el) => {
-            const t = (el.innerText || "").replace(/\s+/g, " ").trim();
-            if (isAuto) return /^(自动|Auto)\b/i.test(t) || t.includes("自动 根据需求");
-            return t.toLowerCase().includes(target.toLowerCase());
-          });
-          if (hit) {
-            hit.click();
-            return (hit.innerText || "").replace(/\s+/g, " ").trim();
-          }
-          return null;
-        },
-        { target: requestedMode, isAuto: wantAuto }
-      );
-      if (switched) {
-        activeMode = switched;
-        await page.waitForTimeout(700);
-      } else {
-        await page.keyboard.press("Escape");
+      if (await openModeMenu()) {
+        await page.waitForTimeout(550);
+        const switched = await page.evaluate(
+          ({ target, isAuto }) => {
+            const items = [
+              ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'),
+            ].filter((el) => el.getBoundingClientRect().width > 0);
+            const hit = items.find((el) => {
+              const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+              if (isAuto) return /^(自动|Auto)\b/i.test(t) || t.includes("自动 根据需求");
+              return new RegExp("\\b" + target + "\\b", "i").test(t) || t.toLowerCase().includes(target.toLowerCase());
+            });
+            if (hit) {
+              hit.click();
+              return (hit.innerText || "").replace(/\s+/g, " ").trim();
+            }
+            return null;
+          },
+          { target: requestedMode, isAuto: wantAuto }
+        );
+        if (switched) {
+          activeMode = switched;
+          await page.waitForTimeout(700);
+        } else {
+          await page.keyboard.press("Escape");
+        }
       }
     } catch {}
   }
 
   let activeThinking = "";
   if (requestedThinking && !wantAuto) {
-    currentBtn = await findModeButton();
-    if (currentBtn) {
-      try {
-        await page.click(`loc=role:button[name*="${currentBtn.matched}"]`, { timeout: 2000 });
-        await page.waitForTimeout(500);
-        const thinkItem = await page.evaluate(() => {
-          const el = [...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button')].find(
-            (e) => e.offsetParent !== null && /思考等级|Thinking level|Thinking effort/i.test(e.innerText || "")
-          );
-          if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return null;
-          const r = el.getBoundingClientRect();
-          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    try {
+      if (await openModeMenu()) {
+        await page.waitForTimeout(550);
+        const openedSub = await page.evaluate(() => {
+          const items = [
+            ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button'),
+          ].filter((e) => e.getBoundingClientRect().width > 0);
+          const el = items.find((e) => /思考等级|Thinking level|Thinking effort/i.test(e.innerText || ""));
+          if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+          el.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+          el.click();
+          return true;
         });
-        if (thinkItem) {
-          await page.mouse.move(thinkItem.x, thinkItem.y);
-          await page.waitForTimeout(450);
-          await page.mouse.click(thinkItem.x, thinkItem.y);
-          await page.waitForTimeout(600);
+        if (openedSub) {
+          await page.waitForTimeout(550);
           const pickedThink = await page.evaluate((level) => {
             const patterns = {
               low: /(^|\s)(低|Low)(\s|$)|快速、高效/i,
@@ -345,9 +370,9 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
             };
             const re = patterns[level];
             if (!re) return null;
-            const items = [...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item')].filter(
-              (el) => el.offsetParent !== null
-            );
+            const items = [
+              ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'),
+            ].filter((el) => el.getBoundingClientRect().width > 0);
             const hit = items.find((el) => re.test((el.innerText || "").replace(/\s+/g, " ").trim()));
             if (hit) {
               hit.click();
@@ -364,13 +389,14 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
         } else {
           await page.keyboard.press("Escape");
         }
-      } catch {
-        try { await page.keyboard.press("Escape"); } catch {}
       }
+    } catch {
+      try { await page.keyboard.press("Escape"); } catch {}
     }
   }
 
-  return { mode: activeMode, thinking: activeThinking };
+  const finalBtn = await findModeButton();
+  return { mode: activeMode, thinking: activeThinking, aria: finalBtn ? finalBtn.aria : "" };
 }
 
 // Serialized via .toString() and executed inside ego-browser nodejs runtime.
@@ -511,13 +537,23 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
   };
 }
 
-function sendTurn({ prompt, targetUrl, account, server, attachMention, mode, thinking, approveMode, timeoutSec }) {
-  const effectiveServer = attachMention && !prompt.trim().startsWith("@") ? server : "";
+function sendTurn({ prompt, targetUrl, account, server, attachMention, isNewChat, mode, thinking, approveMode, timeoutSec }) {
+  const isAutoMode = !mode || /^(auto|自动)$/i.test(mode);
+  const userTypedAt = prompt.trim().startsWith("@");
+  // Attach @<server> chip ONLY on brand-new chats in Auto mode (or when user explicitly typed @).
+  // In Carbon/thinking modes or follow-up turns of an existing chat, forcing @<server> chip can cause
+  // Gemini to refuse or stall after tools/list; referencing the server name in plain text works cleanly.
+  const useAtChip = attachMention && !userTypedAt && isNewChat && isAutoMode;
+  const effectivePrompt =
+    attachMention && !useAtChip && !userTypedAt && isNewChat && server && !prompt.toLowerCase().includes(server.toLowerCase())
+      ? `用 ${server} 完成以下任务：${prompt}`
+      : prompt;
   const cfg = {
     spaceName: SPACE_NAME,
-    prompt,
+    prompt: effectivePrompt,
     targetUrl: targetUrl || `https://gemini.google.com/u/${account}/app`,
-    server: effectiveServer,
+    server: useAtChip ? server : "",
+    plainServerFallback: useAtChip ? server : "",
     mode: mode || "auto",
     thinking: thinking || "",
     approveMode, // "none" | "once" | "always"
@@ -552,7 +588,11 @@ try {
 const normCur = (curUrl || "").split("?")[0];
 const normTarget = CFG.targetUrl.split("?")[0];
 if (normCur !== normTarget) {
-  await page.goto(CFG.targetUrl, { waitUntil: "domcontentloaded" });
+  try {
+    await page.goto(CFG.targetUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
+  } catch (e) {
+    if (!String(e && e.message || e).includes("timed out")) throw e;
+  }
   await page.waitForFunction(() => !!document.querySelector('[role="textbox"]'), undefined, { timeout: 25000 });
   await page.waitForTimeout(1200);
 }
@@ -568,34 +608,66 @@ const initialState = await page.evaluate(() => {
   };
 });
 
+async function clearTextbox() {
+  await page.evaluate(() => {
+    const tb = document.querySelector('[role="textbox"]');
+    if (!tb) return;
+    tb.focus();
+    document.execCommand("selectAll", false, null);
+    document.execCommand("delete", false, null);
+  });
+  await page.waitForTimeout(120);
+}
+
+// Clear any stale draft text in the textbox before typing
 await page.click('[role="textbox"]');
-await page.waitForTimeout(250);
+await page.waitForTimeout(150);
+const hadDraft = await page.evaluate(() => {
+  const tb = document.querySelector('[role="textbox"]');
+  return tb ? tb.innerText.trim().length > 0 : false;
+});
+if (hadDraft) await clearTextbox();
 
 let mentionAttached = false;
 if (CFG.server) {
-  await page.keyboard.type("@" + CFG.server);
+  await page.keyboard.type("@" + CFG.server, { delay: 20 });
   try {
-    await page.waitForSelector("css=.at-mentions-v2-item", { timeout: 5000 });
-    await page.waitForTimeout(700);
+    await page.waitForSelector("css=.at-mentions-v2-item", { timeout: 4500 });
+    await page.waitForTimeout(550);
     const matchIdx = await page.evaluate((srv) => {
       const items = [...document.querySelectorAll(".at-mentions-v2-item")];
-      const idx = items.findIndex((el) => el.textContent && el.textContent.toLowerCase().includes(srv.toLowerCase()));
-      return idx >= 0 ? idx : 0;
+      return items.findIndex((el) => el.textContent && el.textContent.toLowerCase().includes(srv.toLowerCase()));
     }, CFG.server);
-    await page.click("css=.at-mentions-v2-item >> nth=" + matchIdx);
-    await page.waitForTimeout(350);
-    mentionAttached = await page.evaluate(() => !!document.querySelector('[data-at-mention-chip="true"]'));
+    if (matchIdx >= 0) {
+      await page.click("css=.at-mentions-v2-item >> nth=" + matchIdx);
+      await page.waitForTimeout(350);
+      mentionAttached = await page.evaluate(() => !!document.querySelector('[data-at-mention-chip="true"]'));
+    } else {
+      // Never click unrelated idx=0 (e.g. Google Keep); dismiss dropdown & clear typed @server
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(120);
+      await clearTextbox();
+    }
   } catch {
-    await page.keyboard.insertText(" ");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
+    await clearTextbox();
   }
 }
 
-await page.keyboard.insertText((mentionAttached ? "" : " ") + CFG.prompt);
+const finalInsert =
+  CFG.server && !mentionAttached && CFG.plainServerFallback && !CFG.prompt.toLowerCase().includes(CFG.plainServerFallback.toLowerCase())
+    ? "用 " + CFG.plainServerFallback + " 完成以下任务：" + CFG.prompt
+    : (mentionAttached ? " " : "") + CFG.prompt;
+await page.keyboard.insertText(finalInsert);
 await page.waitForTimeout(350);
 
 const sentViaBtn = await page.evaluate(() => {
-  const btn = document.querySelector('button[aria-label*="发送"], button[aria-label*="Send"]');
-  if (btn && !btn.disabled) { btn.click(); return true; }
+  const btns = [...document.querySelectorAll('button[aria-label*="发送"], button[aria-label*="Send"]')].filter(
+    (b) => b.getBoundingClientRect().width > 0 && !b.disabled
+  );
+  const btn = btns[btns.length - 1];
+  if (btn) { btn.click(); return true; }
   return false;
 });
 if (!sentViaBtn) {
@@ -683,13 +755,14 @@ async function askConfirmInteractive(rl, pending) {
 
 async function executePrompt(opts, state, rl) {
   const savedUrl = getSavedUrl(state, opts.account);
-  const targetUrl = !opts.forceNew && savedUrl ? savedUrl : `https://gemini.google.com/u/${opts.account}/app`;
+  const isNewChat = opts.forceNew || !savedUrl;
+  const targetUrl = !isNewChat ? savedUrl : `https://gemini.google.com/u/${opts.account}/app`;
   const approveMode = opts.alwaysAllow ? "always" : opts.yolo ? "once" : "none";
   const attachMention = !opts.noMention && Boolean(opts.server);
 
   const modelTag = opts.thinking && opts.mode !== "auto" ? `${opts.mode}/${opts.thinking}` : opts.mode;
   process.stderr.write(
-    `[gdev u${opts.account}${attachMention ? ` @${opts.server}` : ""} ${modelTag}] 正在调用 Gemini...\n`
+    `[gdev u${opts.account}${attachMention ? ` ${opts.server}` : ""} ${modelTag}${isNewChat ? " new" : ""}] 正在调用 Gemini...\n`
   );
   let res = sendTurn({
     prompt: opts.prompt,
@@ -697,6 +770,7 @@ async function executePrompt(opts, state, rl) {
     account: opts.account,
     server: opts.server,
     attachMention,
+    isNewChat,
     mode: opts.mode,
     thinking: opts.thinking,
     approveMode,
@@ -852,8 +926,11 @@ async function main() {
         opts.mode = parsed.mode;
         opts.thinking = parsed.thinking;
         console.log(`Model: ${opts.mode}, thinking: ${opts.thinking || "default"}`);
+        if (opts.account === "1" && opts.mode.toLowerCase() === "neon") {
+          console.log("Tip: Ultra (/u/1) 账号上 Neon 档位常被 Google 服务端直接拒答，建议改用 '/model carbon medium' 或 '/model carbon high'。");
+        }
         if (parsed.thinkingOnly && opts.mode === "auto") {
-          console.log("Note: 'auto' mode hides manual thinking level in Gemini UI; e.g. use '/model neon medium' or '/model carbon high'.");
+          console.log("Note: 'auto' mode hides manual thinking level in Gemini UI; e.g. use '/model carbon medium' or '/model carbon high'.");
         }
         return askNext();
       }
