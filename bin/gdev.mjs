@@ -106,6 +106,20 @@ function setSavedUrl(state, account, url) {
   else delete state.urls[account];
   state.account = account;
   state.url = url || null;
+  if (url) {
+    const parsed = parseGeminiChatUrl(url, account);
+    if (parsed) {
+      const recent = Array.isArray(state.recent) ? state.recent : [];
+      const filtered = recent.filter((r) => r && r.url !== parsed.url);
+      filtered.unshift({
+        account: parsed.account,
+        chatId: parsed.chatId,
+        url: parsed.url,
+        updatedAt: new Date().toISOString(),
+      });
+      state.recent = filtered.slice(0, 20);
+    }
+  }
   saveState(state);
 }
 
@@ -114,28 +128,57 @@ function saveState(st) {
   fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2) + "\n", { mode: 0o600 });
 }
 
-function parseGeminiChatUrl(raw) {
+function parseGeminiChatUrl(raw, fallbackAccount = "1") {
   const s = String(raw || "").trim().replace(/^<|>$/g, "");
   const m = /^https?:\/\/gemini\.google\.com\/(?:u\/(\d+)\/)?app\/([a-z0-9]+)/i.exec(s);
-  if (!m) return null;
-  const account = m[1] ?? "0";
-  const chatId = m[2];
-  return { account, chatId, url: `https://gemini.google.com/u/${account}/app/${chatId}` };
+  if (m) {
+    const account = m[1] ?? "0";
+    const chatId = m[2];
+    return { account, chatId, url: `https://gemini.google.com/u/${account}/app/${chatId}` };
+  }
+  if (/^[a-f0-9]{12,32}$/i.test(s)) {
+    const account = String(fallbackAccount || "1");
+    return { account, chatId: s, url: `https://gemini.google.com/u/${account}/app/${s}` };
+  }
+  return null;
+}
+
+function formatRecentList(state) {
+  const recent = Array.isArray(state.recent) ? state.recent : [];
+  const entries = [...recent];
+  for (const [acc, u] of Object.entries(state.urls || {})) {
+    if (u && !entries.some((e) => e.url === u)) {
+      const p = parseGeminiChatUrl(u, acc);
+      if (p) entries.push({ account: p.account, chatId: p.chatId, url: p.url, updatedAt: "" });
+    }
+  }
+  if (!entries.length) return "No saved Gemini conversations yet.";
+  return entries
+    .map((e, i) => {
+      const current = state.urls?.[e.account] === e.url ? " [current]" : "";
+      const ts = e.updatedAt ? `  (${e.updatedAt.slice(0, 19).replace("T", " ")}Z)` : "";
+      return `  [${i + 1}] /u/${e.account}  ${e.chatId}${current}  ${e.url}${ts}`;
+    })
+    .join("\n");
 }
 
 function printHelp() {
   console.log(`gdev - Terminal CLI for gemini.google.com + remote MCP (@Server)
 
 Usage:
-  gdev                          Start interactive REPL (reuses last chat for this account unless -n)
+  gdev                          Start interactive REPL (resumes last chat for this account unless -n)
+  gdev resume [url|id] [prompt] Resume last chat or a specific Gemini chat URL/ID (like codex/agy resume)
+  gdev resume --list            List recently used / attached Gemini conversations
   gdev "your prompt"            One-shot prompt (reuses last chat for this account unless -n)
   gdev -n "your prompt"         Force a brand-new Gemini conversation
 
 Options:
   -p, --prompt <text>           One-shot prompt text
-  -c, --continue                Explicitly continue last saved conversation (now the default)
+  -r, --resume [url|id]         Resume last chat or attach to a Gemini chat URL/ID and enter REPL
+  -c, --continue                Explicitly continue last saved conversation (default)
   -n, --new                     Force a brand-new conversation (do not reuse last URL)
-  --open <url>                  Take over an existing gemini.google.com/u/<n>/app/<id> chat URL
+  --open <url|id>               Bind an existing Gemini chat URL or ID (non-interactive unless prompt given)
+  --list                        List saved recent Gemini conversations (with resume / sessions)
   -u, --account <0|1|...>       Google account slot (/u/0/, /u/1/; default: GDEV_ACCOUNT or 1)
   --u0 / --u1                   Shortcut for -u 0 / -u 1
   -s, --server <name>           MCP connector @name to attach (default: GDEV_SERVER / MCP_SERVER_NAME / Airlock)
@@ -149,11 +192,13 @@ Options:
   -h, --help                    Show this help
 
 Interactive REPL commands:
+  /resume [url|id|#]            Resume a Gemini chat by URL, chat ID, or recent index (no arg lists recent)
+  /sessions                     List recently used Gemini conversations
   /new                          Start a new conversation
-  /open <url>                   Take over an existing Gemini web chat URL
+  /open <url|id>                Alias of /resume <url|id>
   /u0, /u1, /u <n>              Switch Google account slot (e.g. Pro <-> Ultra)
   /server <name|off>            Change or disable @<server> mention
-  /model [model] [thinking]     Switch model & thinking (e.g. /model auto, /model carbon high, /model neon medium, /model high)
+  /model [model] [thinking]     Switch model & thinking (e.g. /model auto, /model carbon high, /model neon high, /model high)
   /yolo                         Toggle auto-approve tool prompts
   /url                          Show current Gemini conversation URL
   /quit, /exit                  Close browser task space and exit
@@ -173,6 +218,9 @@ function parseArgs(argv) {
     prompt: "",
     cont: false,
     forceNew: false,
+    resumeMode: false,
+    resumeTarget: "",
+    listSessions: false,
     account: defaults.account,
     server: defaults.server,
     mode: normalizeModel(defaults.mode || "auto"),
@@ -185,12 +233,27 @@ function parseArgs(argv) {
     closeOnly: false,
     help: false,
   };
+  let startIdx = 0;
+  if (argv[0] === "resume") {
+    opts.resumeMode = true;
+    startIdx = 1;
+  } else if (argv[0] === "sessions" || argv[0] === "ls") {
+    opts.listSessions = true;
+    startIdx = 1;
+  }
   const rest = [];
-  for (let i = 0; i < argv.length; i++) {
+  for (let i = startIdx; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h" || a === "--help") opts.help = true;
     else if (a === "-c" || a === "--continue") opts.cont = true;
     else if (a === "-n" || a === "--new") opts.forceNew = true;
+    else if (a === "--list" || a === "-l") opts.listSessions = true;
+    else if (a === "-r" || a === "--resume") {
+      opts.resumeMode = true;
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-") && parseGeminiChatUrl(argv[i + 1], opts.account)) {
+        opts.resumeTarget = argv[++i];
+      }
+    }
     else if (a === "-y" || a === "--yolo" || a === "--dangerously-skip-permissions") opts.yolo = true;
     else if (a === "--always-allow") { opts.yolo = true; opts.alwaysAllow = true; }
     else if (a === "--no-mention") opts.noMention = true;
@@ -216,6 +279,11 @@ function parseArgs(argv) {
       process.exit(2);
     } else {
       rest.push(a);
+    }
+  }
+  if (opts.resumeMode && !opts.resumeTarget && rest.length > 0) {
+    if (parseGeminiChatUrl(rest[0], opts.account) || /^\d+$/.test(rest[0])) {
+      opts.resumeTarget = rest.shift();
     }
   }
   opts.prompt = rest.join(" ").trim();
@@ -872,16 +940,42 @@ async function main() {
 
   const state = loadState();
 
-  if (opts.openUrl) {
-    const parsed = parseGeminiChatUrl(opts.openUrl);
+  if (opts.listSessions) {
+    console.log(formatRecentList(state));
+    return;
+  }
+
+  function resolveResumeTarget(raw, fallbackAcc) {
+    if (/^\d+$/.test(raw)) {
+      const idx = Number(raw) - 1;
+      const recent = Array.isArray(state.recent) ? state.recent : [];
+      if (recent[idx]) return { account: recent[idx].account, chatId: recent[idx].chatId, url: recent[idx].url };
+      return null;
+    }
+    return parseGeminiChatUrl(raw, fallbackAcc);
+  }
+
+  if (opts.resumeTarget) {
+    const parsed = resolveResumeTarget(opts.resumeTarget, opts.account);
     if (!parsed) {
-      console.error("Invalid Gemini chat URL. Expected: https://gemini.google.com/u/<n>/app/<id>");
+      console.error("Invalid Gemini chat URL, chat ID, or recent index. Run `gdev resume --list` to view saved sessions.");
       process.exit(2);
     }
     opts.account = parsed.account;
     opts.forceNew = false;
     setSavedUrl(state, parsed.account, parsed.url);
-    if (!opts.prompt) {
+  }
+
+  if (opts.openUrl) {
+    const parsed = resolveResumeTarget(opts.openUrl, opts.account);
+    if (!parsed) {
+      console.error("Invalid Gemini chat URL or ID. Expected: https://gemini.google.com/u/<n>/app/<id> or <chat-id>");
+      process.exit(2);
+    }
+    opts.account = parsed.account;
+    opts.forceNew = false;
+    setSavedUrl(state, parsed.account, parsed.url);
+    if (!opts.prompt && !opts.resumeMode) {
       console.log(`Attached to Gemini chat (/u/${parsed.account}): ${parsed.url}`);
       return;
     }
@@ -893,7 +987,7 @@ async function main() {
     process.exit(ok ? 0 : 1);
   }
 
-  // Interactive REPL mode (like agy): reuse last conversation for this account unless -n / --new
+  // Interactive REPL mode (like agy / codex): reuse last conversation for this account unless -n / --new
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   let curState = state;
   if (opts.forceNew) {
@@ -905,7 +999,10 @@ async function main() {
   console.log(
     `gdev interactive mode (account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, model: ${modelDesc}, yolo: ${opts.yolo ? "on" : "off"}, chat: ${activeUrl ? "resumed" : "new"})`
   );
-  console.log(`Commands: /new  /open <url>  /u0  /u1  /server <name|off>  /model [model] [thinking]  /yolo  /url  /quit\n`);
+  if (activeUrl) {
+    console.log(`Resumed: ${activeUrl}`);
+  }
+  console.log(`Commands: /resume [url|id|#]  /sessions  /new  /u0  /u1  /server <name|off>  /model [model] [thinking]  /yolo  /url  /quit\n`);
 
   const askNext = () => {
     const mTag = opts.mode !== "auto" ? `:${opts.mode}${opts.thinking ? "/" + opts.thinking : ""}` : "";
@@ -923,16 +1020,25 @@ async function main() {
         console.log("Started fresh conversation.");
         return askNext();
       }
-      if (text === "/open" || text.startsWith("/open ")) {
-        const raw = text.slice("/open".length).trim();
-        const parsed = parseGeminiChatUrl(raw);
+      if (text === "/sessions" || text === "/ls") {
+        console.log(formatRecentList(curState));
+        return askNext();
+      }
+      if (text === "/resume" || text.startsWith("/resume ") || text === "/open" || text.startsWith("/open ")) {
+        const raw = text.replace(/^\/(resume|open)/, "").trim();
+        if (!raw) {
+          console.log(formatRecentList(curState));
+          console.log("Usage: /resume <url|chat-id|#>  (e.g. /resume 3671dbfc2f7075bd or /resume 1)");
+          return askNext();
+        }
+        const parsed = resolveResumeTarget(raw, opts.account);
         if (!parsed) {
-          console.log("Usage: /open https://gemini.google.com/u/1/app/<chat-id>");
+          console.log("Usage: /resume https://gemini.google.com/u/1/app/<chat-id>  或  /resume <chat-id>  或  /resume <#>");
           return askNext();
         }
         opts.account = parsed.account;
         setSavedUrl(curState, parsed.account, parsed.url);
-        console.log(`已接管老对话（账号 /u/${parsed.account}）：${parsed.url}`);
+        console.log(`Resumed (/u/${parsed.account}): ${parsed.url}`);
         return askNext();
       }
       if (text === "/u0" || text === "/u1" || text.startsWith("/u ")) {
