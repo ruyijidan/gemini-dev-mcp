@@ -10,6 +10,52 @@ const STATE_FILE = path.join(STATE_DIR, "state.json");
 const USER_CONFIG_FILE = path.join(os.homedir(), ".config", "gdev", "config.env");
 const SPACE_NAME = process.env.GDEV_SPACE || "gdev-cli";
 const EGO_BIN = process.env.GDEV_EGO_BIN || "ego-browser";
+const AX_BIN = process.env.GDEV_AX_BIN || "gdev-ax";
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function runAx(args, stdinText = null, timeoutMs = 20_000) {
+  const res = spawnSync(AX_BIN, args, {
+    input: stdinText === null ? undefined : stdinText,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (res.error) {
+    return { ok: false, error: `ax_exec_failed: ${res.error.message}`, code: -1 };
+  }
+  const raw = (res.stdout || "").trim();
+  if (!raw) {
+    return { ok: false, error: (res.stderr || "empty_ax_output").trim(), code: res.status ?? 1 };
+  }
+  const lastLine = raw.split("\n").pop().trim();
+  try {
+    return { ...JSON.parse(lastLine), exitCode: res.status ?? 0 };
+  } catch {
+    return { ok: false, error: `invalid_ax_json: ${lastLine.slice(0, 200)}`, exitCode: res.status ?? 1 };
+  }
+}
+
+function probeAppBackend() {
+  const st = runAx(["status"], null, 6000);
+  if (st.ok && st.ax_trusted && st.app_found) return st;
+  return null;
+}
+
+function formatAppSidebar(sb) {
+  if (!sb || !sb.ok) return `Failed to read Gemini.app sidebar: ${sb?.error || "unknown"}`;
+  const items = sb.items || [];
+  if (!items.length) return `Gemini.app (active: ${sb.active_window_title || "unknown"}) — no sidebar conversations found.`;
+  const lines = [`Gemini.app sessions (active: ${sb.active_window_title || "unknown"}):`];
+  for (const it of items) {
+    const cur = sb.active_window_title && sb.active_window_title.includes(it.title) ? " [active]" : "";
+    const st = it.status && it.status !== "idle" ? ` (${it.status})` : "";
+    lines.push(`  [${it.index}] ${it.title}${cur}${st}`);
+  }
+  return lines.join("\n");
+}
 
 function parseEnvFile(filePath) {
   const out = {};
@@ -34,6 +80,7 @@ function loadDefaults() {
     repoEnv = parseEnvFile(repoEnvPath);
   } catch {}
   return {
+    backend: (process.env.GDEV_BACKEND ?? userCfg.GDEV_BACKEND ?? "auto").toLowerCase(),
     server: process.env.GDEV_SERVER ?? userCfg.GDEV_SERVER ?? repoEnv.MCP_SERVER_NAME ?? "Airlock",
     account: process.env.GDEV_ACCOUNT ?? userCfg.GDEV_ACCOUNT ?? "1",
     mode: process.env.GDEV_MODE ?? userCfg.GDEV_MODE ?? "keep",
@@ -173,16 +220,17 @@ Usage:
   gdev -n "your prompt"         Force a brand-new Gemini conversation
 
 Options:
+  --backend <auto|app|ego>      Driver backend: app (native macOS Gemini.app via AX, zero browser) | ego (ego-browser) | auto (prefer app)
   -p, --prompt <text>           One-shot prompt text
-  -r, --resume [url|id]         Resume last chat or attach to a Gemini chat URL/ID and enter REPL
-  -c, --continue                Explicitly continue last saved conversation (default)
-  -n, --new                     Force a brand-new conversation (do not reuse last URL)
-  --open <url|id>               Bind an existing Gemini chat URL or ID (non-interactive unless prompt given)
-  --list                        List saved recent Gemini conversations (with resume / sessions)
-  -u, --account <0|1|...>       Google account slot (/u/0/, /u/1/; default: GDEV_ACCOUNT or 1)
+  -r, --resume [target]         Resume last chat or switch to a sidebar title/index (app) or URL/ID (ego)
+  -c, --continue                Explicitly continue active/last conversation (default)
+  -n, --new                     Force a brand-new conversation
+  --open <url|id>               Bind an existing Gemini web chat URL/ID (ego backend) or sidebar title (app backend)
+  --list                        List live Gemini.app conversations (app) or recent URLs (ego)
+  -u, --account <0|1|...>       Google account slot for ego backend (/u/0/, /u/1/; default: GDEV_ACCOUNT or 1)
   --u0 / --u1                   Shortcut for -u 0 / -u 1
-  -s, --server <name>           MCP connector @name to attach (default: GDEV_SERVER / MCP_SERVER_NAME / Airlock)
-  --no-mention                  Send prompt without @<server> prefix
+  -s, --server <name>           MCP connector name (default: GDEV_SERVER / MCP_SERVER_NAME / Airlock)
+  --no-mention                  Send prompt without MCP prefix
   -m, --model, --mode <name>    Gemini model/mode: keep | auto | Helium | Neon | Carbon (default: keep)
   --thinking <low|medium|high>  Thinking level for Neon/Carbon (低 / 中 / 高)
   -y, --yolo                    Auto-approve tool confirmation prompts ("允许一次" / "允许" / "Allow once")
@@ -192,21 +240,23 @@ Options:
   -h, --help                    Show this help
 
 Interactive REPL commands:
-  /resume [url|id|#]            Resume a Gemini chat by URL, chat ID, or recent index (no arg lists recent)
-  /sessions                     List recently used Gemini conversations
+  /resume [title|#|url|id]      Resume/switch chat (no arg lists live sessions)
+  /sessions                     List live Gemini.app sessions (app) or saved recent sessions (ego)
   /new                          Start a new conversation
-  /open <url|id>                Alias of /resume <url|id>
-  /u0, /u1, /u <n>              Switch Google account slot (e.g. Pro <-> Ultra)
-  /server <name|off>            Change or disable @<server> mention
+  /backend <app|ego>            Switch between native Gemini.app (app) and ego-browser (ego)
+  /open <url|id|title>          Alias of /resume
+  /u0, /u1, /u <n>              Switch Google account slot (ego backend)
+  /server <name|off>            Change or disable MCP server hint
   /model [model] [thinking]     Switch model & thinking (e.g. /model auto, /model carbon high, /model neon high, /model high)
   /yolo                         Toggle auto-approve tool prompts
-  /url                          Show current Gemini conversation URL
-  /quit, /exit                  Close browser task space and exit
+  /url                          Show current conversation title/model (app) or URL (ego)
+  /quit, /exit                  Exit REPL
 
 Environment / ~/.config/gdev/config.env:
+  GDEV_BACKEND  Driver backend: auto (default, prefers native Gemini.app) | app | ego
   GDEV_SERVER   Default MCP server name (default: MCP_SERVER_NAME from .env or Airlock)
-  GDEV_ACCOUNT  Default Google account index (default: 1)
-  GDEV_MODE     Default Gemini model/mode (default: keep — preserves web chat's current model/thinking; or auto / Helium / Neon / Carbon)
+  GDEV_ACCOUNT  Default Google account index for ego backend (default: 1)
+  GDEV_MODE     Default Gemini model/mode (default: keep — preserves current model/thinking; or auto / Helium / Neon / Carbon)
   GDEV_THINKING Default thinking level for Neon/Carbon (low | medium | high)
   GDEV_YOLO     Set to 1 to auto-approve tool prompts by default
 `);
@@ -215,6 +265,7 @@ Environment / ~/.config/gdev/config.env:
 function parseArgs(argv) {
   const defaults = loadDefaults();
   const opts = {
+    backend: defaults.backend || "auto",
     prompt: "",
     cont: false,
     forceNew: false,
@@ -248,9 +299,17 @@ function parseArgs(argv) {
     else if (a === "-c" || a === "--continue") opts.cont = true;
     else if (a === "-n" || a === "--new") opts.forceNew = true;
     else if (a === "--list" || a === "-l") opts.listSessions = true;
+    else if (a === "--backend" && i + 1 < argv.length) {
+      const b = argv[++i].toLowerCase();
+      if (!["auto", "app", "ego"].includes(b)) {
+        console.error(`Invalid --backend "${b}". Use: auto | app | ego`);
+        process.exit(2);
+      }
+      opts.backend = b;
+    }
     else if (a === "-r" || a === "--resume") {
       opts.resumeMode = true;
-      if (i + 1 < argv.length && !argv[i + 1].startsWith("-") && parseGeminiChatUrl(argv[i + 1], opts.account)) {
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) {
         opts.resumeTarget = argv[++i];
       }
     }
@@ -282,7 +341,7 @@ function parseArgs(argv) {
     }
   }
   if (opts.resumeMode && !opts.resumeTarget && rest.length > 0) {
-    if (parseGeminiChatUrl(rest[0], opts.account) || /^\d+$/.test(rest[0])) {
+    if (parseGeminiChatUrl(rest[0], opts.account) || /^\d+$/.test(rest[0]) || rest.length === 1) {
       opts.resumeTarget = rest.shift();
     }
   }
@@ -893,7 +952,149 @@ async function askConfirmInteractive(rl, pending) {
   });
 }
 
+async function executePromptApp(opts, rl) {
+  const approveMode = opts.alwaysAllow ? "always" : opts.yolo ? "once" : "none";
+
+  if (opts.forceNew) {
+    const nc = runAx(["new-chat"]);
+    if (!nc.ok) throw new Error(`gdev-ax new-chat failed: ${nc.error || JSON.stringify(nc)}`);
+    await sleepMs(500);
+  }
+
+  if ((opts.mode && opts.mode !== "keep") || opts.thinking) {
+    const mArgs = ["set-model"];
+    if (opts.mode && opts.mode !== "keep") mArgs.push("--model", opts.mode);
+    if (opts.thinking && opts.mode !== "auto") mArgs.push("--thinking", opts.thinking);
+    const sm = runAx(mArgs);
+    if (!sm.ok) {
+      process.stderr.write(`[gdev app] 切换模型提示: ${sm.error || "failed"}\n`);
+    }
+  }
+
+  const before = runAx(["inspect"]);
+  if (!before.ok) {
+    throw new Error(`gdev-ax inspect failed: ${before.error || JSON.stringify(before)}`);
+  }
+
+  const isFresh = (before.total_chat_rows || 0) === 0;
+  let promptToSend = opts.prompt;
+  if (
+    isFresh &&
+    !opts.noMention &&
+    opts.server &&
+    !promptToSend.trim().startsWith("@") &&
+    !promptToSend.toLowerCase().includes(opts.server.toLowerCase())
+  ) {
+    promptToSend = `请使用 ${opts.server} 完成以下任务：${promptToSend}`;
+  }
+
+  const curModel = (before.model_desc || "").replace(/，选择模型$/, "") || opts.mode || "keep";
+  process.stderr.write(
+    `[gdev app${!opts.noMention && opts.server ? ` ${opts.server}` : ""} ${curModel}${isFresh ? " new" : ""}] 正在调用原生 Gemini.app...\n`
+  );
+
+  const sendRes = runAx(["send", "--message-stdin", "--clear"], promptToSend, 20_000);
+  if (!sendRes.ok) {
+    throw new Error(`gdev-ax send failed: ${sendRes.blocked_by || sendRes.error || JSON.stringify(sendRes)}`);
+  }
+
+  const timeoutSec = Math.max(15, Math.min(opts.timeoutSec || 240, 600));
+  const beforeAssistCount = before.assistant_count || 0;
+  const beforeLastText = (before.last_assistant_text || "").trim();
+  const approvedTools = [];
+  let sawGenerating = Boolean(sendRes.is_generating);
+  let lastSeenText = "";
+  let stableTicks = 0;
+  let finalReply = "";
+  let finalTitle = sendRes.window_title || before.window_title || "";
+  let timedOut = true;
+
+  for (let sec = 1; sec <= timeoutSec; sec++) {
+    await sleepMs(1000);
+    const snap = runAx(["inspect"], null, 15_000);
+    if (!snap.ok) continue;
+
+    finalTitle = snap.window_title || finalTitle;
+    if (snap.is_generating) sawGenerating = true;
+
+    const permBtns = Array.isArray(snap.permission_buttons) ? snap.permission_buttons : [];
+    if (snap.has_permission_prompt && permBtns.length > 0) {
+      const btnLabels = permBtns
+        .map((b) => (b.title || b.desc || b.help || "").trim())
+        .filter(Boolean);
+      if (approveMode === "none") {
+        if (!rl) {
+          console.error("[gdev app] Gemini.app 请求工具授权，但当前非交互模式；请加 -y / --yolo 重试。");
+          console.error((snap.permission_texts || []).join("\n") || btnLabels.join(" / "));
+          process.exit(3);
+        }
+        const chosen = await askConfirmInteractive(rl, {
+          prompt: (snap.permission_texts || []).join("\n") || `工具权限确认: ${btnLabels.join(" / ")}`,
+          buttons: btnLabels,
+        });
+        const ap = runAx(["approve", "--button", chosen]);
+        if (ap.ok) approvedTools.push({ sec, button: ap.pressed || chosen });
+        await sleepMs(1200);
+        continue;
+      } else {
+        const ap = runAx(["approve", "--mode", approveMode]);
+        if (ap.ok) {
+          approvedTools.push({ sec, button: ap.pressed || approveMode });
+          await sleepMs(1500);
+          continue;
+        }
+      }
+    }
+
+    const curText = (snap.last_assistant_text || "").trim();
+    const curAssistCount = snap.assistant_count || 0;
+    const hasNewReply =
+      curText.length > 0 &&
+      (curAssistCount > beforeAssistCount || curText !== beforeLastText);
+
+    if (!snap.is_generating && !snap.has_permission_prompt && hasNewReply) {
+      if (snap.last_assistant_has_copy) {
+        if (curText === lastSeenText) {
+          stableTicks += 1;
+        } else {
+          lastSeenText = curText;
+          stableTicks = 0;
+        }
+        if (stableTicks >= 1) {
+          finalReply = curText;
+          timedOut = false;
+          break;
+        }
+      } else if (sawGenerating) {
+        if (curText === lastSeenText) stableTicks += 1;
+        else { lastSeenText = curText; stableTicks = 0; }
+        if (stableTicks >= 2) {
+          finalReply = curText;
+          timedOut = false;
+          break;
+        }
+      }
+    } else if (curText && curText !== beforeLastText) {
+      lastSeenText = curText;
+    }
+  }
+
+  if (approvedTools.length) {
+    process.stderr.write(`[gdev app] 已确认工具调用 ${approvedTools.length} 次\n`);
+  }
+  if (timedOut) {
+    console.error(`[gdev app] 等待超时（>${timeoutSec}s），当前窗口: ${finalTitle}`);
+    if (lastSeenText) console.log(lastSeenText);
+    return false;
+  }
+  console.log("\n" + finalReply + "\n");
+  return true;
+}
+
 async function executePrompt(opts, state, rl) {
+  if (opts.activeBackend === "app") {
+    return await executePromptApp(opts, rl);
+  }
   const savedUrl = getSavedUrl(state, opts.account);
   const isNewChat = opts.forceNew || !savedUrl;
   const targetUrl = !isNewChat ? savedUrl : `https://gemini.google.com/u/${opts.account}/app`;
@@ -967,8 +1168,40 @@ async function main() {
 
   const state = loadState();
 
+  // Resolve backend: prefer native Gemini.app unless user explicitly passed --backend ego or a Gemini web URL
+  const targetLooksLikeWebUrl = (s) => /^https?:\/\/gemini\.google\.com\//i.test(String(s || "").trim());
+  let appProbe = null;
+  if (opts.backend === "ego") {
+    opts.activeBackend = "ego";
+  } else if (opts.backend === "app") {
+    appProbe = probeAppBackend();
+    if (!appProbe) {
+      const diag = runAx(["status"], null, 6000);
+      console.error(
+        `[gdev] 原生 Gemini.app 后端不可用 (${diag.error || "unknown"})。\n` +
+          (diag.error === "ax_not_trusted"
+            ? "请在 macOS「系统设置 → 隐私与安全性 → 辅助功能」中允许当前终端，或加 --backend ego 改走浏览器。"
+            : "请确认 /Applications/Gemini.app 已打开，或加 --backend ego 改走浏览器。")
+      );
+      process.exit(2);
+    }
+    opts.activeBackend = "app";
+  } else {
+    // auto: if user passed an explicit web URL, use ego; otherwise prefer native Gemini.app if available
+    if (targetLooksLikeWebUrl(opts.openUrl) || targetLooksLikeWebUrl(opts.resumeTarget)) {
+      opts.activeBackend = "ego";
+    } else {
+      appProbe = probeAppBackend();
+      opts.activeBackend = appProbe ? "app" : "ego";
+    }
+  }
+
   if (opts.listSessions) {
-    console.log(formatRecentList(state));
+    if (opts.activeBackend === "app") {
+      console.log(formatAppSidebar(runAx(["sidebar"])));
+    } else {
+      console.log(formatRecentList(state));
+    }
     return;
   }
 
@@ -982,54 +1215,99 @@ async function main() {
     return parseGeminiChatUrl(raw, fallbackAcc);
   }
 
-  if (opts.resumeTarget) {
-    const parsed = resolveResumeTarget(opts.resumeTarget, opts.account);
-    if (!parsed) {
-      console.error("Invalid Gemini chat URL, chat ID, or recent index. Run `gdev resume --list` to view saved sessions.");
-      process.exit(2);
+  function selectAppChat(raw) {
+    if (/^\d+$/.test(raw)) {
+      return runAx(["select", "--index", raw]);
     }
-    opts.account = parsed.account;
-    opts.forceNew = false;
-    setSavedUrl(state, parsed.account, parsed.url);
+    return runAx(["select", "--match", raw]);
+  }
+
+  if (opts.resumeTarget) {
+    if (opts.activeBackend === "app") {
+      const sel = selectAppChat(opts.resumeTarget);
+      if (!sel.ok) {
+        console.error(`Failed to select Gemini.app chat "${opts.resumeTarget}": ${sel.error || "not found"}`);
+        console.error(formatAppSidebar(runAx(["sidebar"])));
+        process.exit(2);
+      }
+      opts.forceNew = false;
+    } else {
+      const parsed = resolveResumeTarget(opts.resumeTarget, opts.account);
+      if (!parsed) {
+        console.error("Invalid Gemini chat URL, chat ID, or recent index. Run `gdev resume --list` to view saved sessions.");
+        process.exit(2);
+      }
+      opts.account = parsed.account;
+      opts.forceNew = false;
+      setSavedUrl(state, parsed.account, parsed.url);
+    }
   }
 
   if (opts.openUrl) {
-    const parsed = resolveResumeTarget(opts.openUrl, opts.account);
-    if (!parsed) {
-      console.error("Invalid Gemini chat URL or ID. Expected: https://gemini.google.com/u/<n>/app/<id> or <chat-id>");
-      process.exit(2);
-    }
-    opts.account = parsed.account;
-    opts.forceNew = false;
-    setSavedUrl(state, parsed.account, parsed.url);
-    if (!opts.prompt && !opts.resumeMode) {
-      console.log(`Attached to Gemini chat (/u/${parsed.account}): ${parsed.url}`);
-      return;
+    if (opts.activeBackend === "app") {
+      const sel = selectAppChat(opts.openUrl);
+      if (!sel.ok) {
+        console.error(`Failed to select Gemini.app chat "${opts.openUrl}": ${sel.error || "not found"}`);
+        process.exit(2);
+      }
+      opts.forceNew = false;
+      if (!opts.prompt && !opts.resumeMode) {
+        console.log(`Selected Gemini.app chat: ${sel.window_title || sel.selected?.title}`);
+        return;
+      }
+    } else {
+      const parsed = resolveResumeTarget(opts.openUrl, opts.account);
+      if (!parsed) {
+        console.error("Invalid Gemini chat URL or ID. Expected: https://gemini.google.com/u/<n>/app/<id> or <chat-id>");
+        process.exit(2);
+      }
+      opts.account = parsed.account;
+      opts.forceNew = false;
+      setSavedUrl(state, parsed.account, parsed.url);
+      if (!opts.prompt && !opts.resumeMode) {
+        console.log(`Attached to Gemini chat (/u/${parsed.account}): ${parsed.url}`);
+        return;
+      }
     }
   }
 
-  // One-shot mode: reuse last conversation for this account by default unless -n / --new is passed
+  // One-shot mode
   if (opts.prompt) {
     const ok = await executePrompt(opts, state, null);
     process.exit(ok ? 0 : 1);
   }
 
-  // Interactive REPL mode (like agy / codex): reuse last conversation for this account unless -n / --new
+  // Interactive REPL mode
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   let curState = state;
   if (opts.forceNew) {
-    setSavedUrl(curState, opts.account, null);
+    if (opts.activeBackend === "app") {
+      runAx(["new-chat"]);
+      opts.forceNew = false;
+    } else {
+      setSavedUrl(curState, opts.account, null);
+    }
   }
 
-  const activeUrl = getSavedUrl(curState, opts.account);
-  const modelDesc = opts.thinking && opts.mode !== "auto" ? `${opts.mode}/${opts.thinking}` : opts.mode;
-  console.log(
-    `gdev interactive mode (account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, model: ${modelDesc}, yolo: ${opts.yolo ? "on" : "off"}, chat: ${activeUrl ? "resumed" : "new"})`
-  );
-  if (activeUrl) {
-    console.log(`Resumed: ${activeUrl}`);
+  if (opts.activeBackend === "app") {
+    const st = runAx(["status"]);
+    const curModel = (st.model_desc || "").replace(/，选择模型$/, "") || opts.mode;
+    console.log(
+      `gdev interactive mode (backend: native Gemini.app, server: ${opts.noMention || !opts.server ? "off" : opts.server}, model: ${curModel}, yolo: ${opts.yolo ? "on" : "off"})`
+    );
+    console.log(`Active chat: ${st.window_title || "Gemini"}`);
+    console.log(`Commands: /resume [title|#]  /sessions  /new  /model [model] [thinking]  /server <name|off>  /yolo  /url  /backend <app|ego>  /quit\n`);
+  } else {
+    const activeUrl = getSavedUrl(curState, opts.account);
+    const modelDesc = opts.thinking && opts.mode !== "auto" ? `${opts.mode}/${opts.thinking}` : opts.mode;
+    console.log(
+      `gdev interactive mode (backend: ego-browser, account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, model: ${modelDesc}, yolo: ${opts.yolo ? "on" : "off"}, chat: ${activeUrl ? "resumed" : "new"})`
+    );
+    if (activeUrl) {
+      console.log(`Resumed: ${activeUrl}`);
+    }
+    console.log(`Commands: /resume [url|id|#]  /sessions  /new  /u0  /u1  /server <name|off>  /model [model] [thinking]  /yolo  /url  /backend <app|ego>  /quit\n`);
   }
-  console.log(`Commands: /resume [url|id|#]  /sessions  /new  /u0  /u1  /server <name|off>  /model [model] [thinking]  /yolo  /url  /quit\n`);
 
   const askNext = () => {
     const mTag =
@@ -1038,29 +1316,75 @@ async function main() {
         : opts.thinking
         ? `:${opts.thinking}`
         : "";
-    const label = `gdev [u${opts.account}${!opts.noMention && opts.server ? ":@" + opts.server : ""}${mTag}${opts.yolo ? ":yolo" : ""}] > `;
+    const backendTag = opts.activeBackend === "app" ? "app" : `u${opts.account}`;
+    const label = `gdev [${backendTag}${!opts.noMention && opts.server ? ":" + opts.server : ""}${mTag}${opts.yolo ? ":yolo" : ""}] > `;
     rl.question(label, async (line) => {
       const text = line.trim();
       if (!text) return askNext();
       if (text === "/quit" || text === "/exit") {
-        try { closeSpace(); } catch {}
+        if (opts.activeBackend === "ego") {
+          try { closeSpace(); } catch {}
+        }
         rl.close();
         return;
       }
+      if (text === "/backend" || text.startsWith("/backend ")) {
+        const b = text.slice("/backend".length).trim().toLowerCase();
+        if (!b) {
+          console.log(`Current backend: ${opts.activeBackend} (use: /backend app | /backend ego)`);
+          return askNext();
+        }
+        if (b === "app") {
+          const p = probeAppBackend();
+          if (!p) {
+            console.log("Native Gemini.app backend unavailable (check Accessibility permission & Gemini.app).");
+          } else {
+            opts.activeBackend = "app";
+            console.log(`Switched to native Gemini.app (${p.window_title}, ${p.model_desc}).`);
+          }
+          return askNext();
+        }
+        if (b === "ego") {
+          opts.activeBackend = "ego";
+          console.log(`Switched to ego-browser backend (/u/${opts.account}).`);
+          return askNext();
+        }
+        console.log("Usage: /backend app | /backend ego");
+        return askNext();
+      }
       if (text === "/new") {
-        setSavedUrl(curState, opts.account, null);
-        console.log("Started fresh conversation.");
+        if (opts.activeBackend === "app") {
+          const nc = runAx(["new-chat"]);
+          console.log(nc.ok ? `Started fresh conversation (${nc.window_title}).` : `Failed: ${nc.error}`);
+        } else {
+          setSavedUrl(curState, opts.account, null);
+          console.log("Started fresh conversation.");
+        }
         return askNext();
       }
       if (text === "/sessions" || text === "/ls") {
-        console.log(formatRecentList(curState));
+        console.log(opts.activeBackend === "app" ? formatAppSidebar(runAx(["sidebar"])) : formatRecentList(curState));
         return askNext();
       }
       if (text === "/resume" || text.startsWith("/resume ") || text === "/open" || text.startsWith("/open ")) {
         const raw = text.replace(/^\/(resume|open)/, "").trim();
         if (!raw) {
-          console.log(formatRecentList(curState));
-          console.log("Usage: /resume <url|chat-id|#>  (e.g. /resume 3671dbfc2f7075bd or /resume 1)");
+          console.log(opts.activeBackend === "app" ? formatAppSidebar(runAx(["sidebar"])) : formatRecentList(curState));
+          console.log(
+            opts.activeBackend === "app"
+              ? "Usage: /resume <#|title>  (e.g. /resume 1 或 /resume 认识 Gemini)"
+              : "Usage: /resume <url|chat-id|#>  (e.g. /resume 3671dbfc2f7075bd or /resume 1)"
+          );
+          return askNext();
+        }
+        if (opts.activeBackend === "app" && !targetLooksLikeWebUrl(raw)) {
+          const sel = selectAppChat(raw);
+          if (!sel.ok) {
+            console.log(`Not found: ${sel.error}. Run /sessions to view sidebar chats.`);
+          } else {
+            const st = runAx(["status"]);
+            console.log(`Switched Gemini.app to: ${st.window_title || sel.window_title} (${(st.model_desc || "").replace(/，选择模型$/, "")})`);
+          }
           return askNext();
         }
         const parsed = resolveResumeTarget(raw, opts.account);
@@ -1068,9 +1392,10 @@ async function main() {
           console.log("Usage: /resume https://gemini.google.com/u/1/app/<chat-id>  或  /resume <chat-id>  或  /resume <#>");
           return askNext();
         }
+        opts.activeBackend = "ego";
         opts.account = parsed.account;
         setSavedUrl(curState, parsed.account, parsed.url);
-        console.log(`Resumed (/u/${parsed.account}): ${parsed.url}`);
+        console.log(`Resumed via ego (/u/${parsed.account}): ${parsed.url}`);
         return askNext();
       }
       if (text === "/u0" || text === "/u1" || text.startsWith("/u ")) {
@@ -1096,14 +1421,31 @@ async function main() {
         const arg = text.replace(/^\/model|^\/mode/, "").trim();
         const parsed = parseModelCommand(arg, opts.mode, opts.thinking);
         if (parsed.showOnly) {
-          console.log(
-            `Current model: ${opts.mode}, thinking: ${opts.thinking || "default"}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}\n` +
-              `Usage: /model auto | /model helium | /model neon [low|medium|high] | /model carbon [low|medium|high] | /model low|medium|high | /model keep`
-          );
+          if (opts.activeBackend === "app") {
+            const st = runAx(["model"]);
+            console.log(`Gemini.app current model: ${st.model_desc || opts.mode}`);
+          } else {
+            console.log(`Current model: ${opts.mode}, thinking: ${opts.thinking || "default"}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}`);
+          }
+          console.log(`Usage: /model auto | /model helium | /model neon [low|medium|high] | /model carbon [low|medium|high] | /model low|medium|high | /model keep`);
           return askNext();
         }
         if (parsed.error) {
           console.log(parsed.error);
+          return askNext();
+        }
+        if (opts.activeBackend === "app") {
+          const mArgs = ["set-model"];
+          if (parsed.mode && parsed.mode !== "keep") mArgs.push("--model", parsed.mode);
+          if (parsed.thinking && parsed.mode !== "auto") mArgs.push("--thinking", parsed.thinking);
+          const sm = runAx(mArgs);
+          if (sm.ok) {
+            opts.mode = "keep";
+            opts.thinking = "";
+            console.log(`Gemini.app model: ${sm.model_desc}`);
+          } else {
+            console.log(`Failed to switch model: ${sm.error || "unknown"}`);
+          }
           return askNext();
         }
         opts.mode = parsed.mode;
@@ -1120,13 +1462,18 @@ async function main() {
         return askNext();
       }
       if (text === "/url") {
-        console.log(getSavedUrl(curState, opts.account) || `https://gemini.google.com/u/${opts.account}/app (new)`);
+        if (opts.activeBackend === "app") {
+          const st = runAx(["status"]);
+          console.log(`Gemini.app: ${st.window_title || "unknown"} | model: ${st.model_desc || "unknown"} | rows: ${st.total_chat_rows ?? "?"}`);
+        } else {
+          console.log(getSavedUrl(curState, opts.account) || `https://gemini.google.com/u/${opts.account}/app (new)`);
+        }
         return askNext();
       }
 
       try {
         opts.prompt = text;
-        opts.forceNew = !getSavedUrl(curState, opts.account);
+        opts.forceNew = opts.activeBackend === "ego" ? !getSavedUrl(curState, opts.account) : false;
         await executePrompt(opts, curState, rl);
       } catch (e) {
         console.error("[gdev error]", e instanceof Error ? e.message : String(e));

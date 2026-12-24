@@ -1,0 +1,1087 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+// gdev-ax: Native macOS Accessibility (AXUIElement) driver for Gemini.app
+// Pure local AXUIElement control — zero network, zero disk writes, zero CDP/browser overhead.
+
+// MARK: - AX Helpers
+
+func copyAttr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+    var value: AnyObject?
+    let err = AXUIElementCopyAttributeValue(el, name as CFString, &value)
+    return err == .success ? value : nil
+}
+
+func strAttr(_ el: AXUIElement, _ name: String) -> String {
+    return (copyAttr(el, name) as? String) ?? ""
+}
+
+func boolAttr(_ el: AXUIElement, _ name: String) -> Bool? {
+    return copyAttr(el, name) as? Bool
+}
+
+func children(of el: AXUIElement) -> [AXUIElement] {
+    return (copyAttr(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+}
+
+func actions(of el: AXUIElement) -> [String] {
+    var names: CFArray?
+    if AXUIElementCopyActionNames(el, &names) == .success, let arr = names as? [String] {
+        return arr
+    }
+    return []
+}
+
+func isAttrSettable(_ el: AXUIElement, _ name: String) -> Bool {
+    var settable: DarwinBoolean = false
+    let err = AXUIElementIsAttributeSettable(el, name as CFString, &settable)
+    return err == .success && settable.boolValue
+}
+
+func jsonString(_ dict: [String: Any]) -> String {
+    guard JSONSerialization.isValidJSONObject(dict),
+          let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+          let s = String(data: data, encoding: .utf8) else {
+        return "{\"ok\":false,\"error\":\"json_serialization_failed\"}"
+    }
+    return s
+}
+
+func printJSONAndExit(_ dict: [String: Any], code: Int32) -> Never {
+    print(jsonString(dict))
+    fflush(stdout)
+    exit(code)
+}
+
+// MARK: - Constants
+
+let permissionButtonKeywords: [String] = [
+    "允许一次", "在此对话中允许", "始终允许", "不允许", "允许", "拒绝",
+    "Allow Once", "Allow once", "Allow in this chat", "Always Allow", "Always allow",
+    "Don't Allow", "Don't allow", "Allow", "Deny", "Reject"
+]
+
+let permissionTextKeywords: [String] = [
+    "要允许 Gemini", "Allow Gemini to", "Let Gemini use"
+]
+
+let excludedSendIds: Set<String> = [
+    "stop_button", "tab_stop_model_selector", "mic_button",
+    "chat-input-mode-ask", "chat-input-mode-assign",
+    "sidebar_header_search", "sidebar_toggle", "collapse_button",
+    "codeModeSwitcherButton", "share_button", "more_button",
+    "chat.scrollToBottomButton"
+]
+
+let excludedSendLabels: Set<String> = [
+    "附加", "文件夹", "共享屏幕", "停止回答", "使用麦克风", "对话", "任务", "发起新对话", "Gemini",
+    "Attach", "Folders", "Share screen", "Share", "Stop", "Stop response", "Use microphone", "Ask", "Assign", "New chat"
+]
+
+let sendKeywords: [String] = [
+    "发送", "提交", "Send", "Submit"
+]
+
+let sidebarNavSkipLabels: Set<String> = [
+    "库", "图片", "已排定", "自定义", "视频", "新建笔记本", "已展开", "已收起", "笔记本", "全部",
+    "Library", "Images", "Scheduled", "Custom", "Videos", "New notebook", "Notebooks", "All"
+]
+
+let disclaimerKeywords: [String] = [
+    "Gemini 是一款 AI 工具", "Gemini is AI and can make mistakes", "Gemini may display inaccurate info"
+]
+
+// MARK: - CLI Parsing
+
+struct CLIOptions {
+    var command: String = "inspect"
+    var match: String = ""
+    var index: Int = 0
+    var message: String = ""
+    var messageStdin: Bool = false
+    var clearInput: Bool = false
+    var model: String = ""
+    var thinking: String = ""
+    var approveMode: String = "once"
+    var buttonLabel: String = ""
+    var dryRun: Bool = false
+}
+
+func parseArgs() -> CLIOptions {
+    var opts = CLIOptions()
+    let args = Array(CommandLine.arguments.dropFirst())
+    if args.isEmpty { return opts }
+    opts.command = args[0]
+    var i = 1
+    while i < args.count {
+        let a = args[i]
+        switch a {
+        case "--match", "-m":
+            if i + 1 < args.count { opts.match = args[i + 1]; i += 1 }
+            else { printJSONAndExit(["ok": false, "error": "missing_match_value"], code: 1) }
+        case "--index":
+            if i + 1 < args.count, let v = Int(args[i + 1]) { opts.index = v; i += 1 }
+            else { printJSONAndExit(["ok": false, "error": "invalid_index_value"], code: 1) }
+        case "--message":
+            if i + 1 < args.count { opts.message = args[i + 1]; i += 1 }
+            else { printJSONAndExit(["ok": false, "error": "missing_message_value"], code: 1) }
+        case "--message-stdin":
+            opts.messageStdin = true
+        case "--clear":
+            opts.clearInput = true
+        case "--model":
+            if i + 1 < args.count { opts.model = args[i + 1]; i += 1 }
+            else { printJSONAndExit(["ok": false, "error": "missing_model_value"], code: 1) }
+        case "--thinking":
+            if i + 1 < args.count { opts.thinking = args[i + 1]; i += 1 }
+            else { printJSONAndExit(["ok": false, "error": "missing_thinking_value"], code: 1) }
+        case "--mode":
+            if i + 1 < args.count { opts.approveMode = args[i + 1]; i += 1 }
+            else { printJSONAndExit(["ok": false, "error": "missing_mode_value"], code: 1) }
+        case "--button":
+            if i + 1 < args.count { opts.buttonLabel = args[i + 1]; i += 1 }
+            else { printJSONAndExit(["ok": false, "error": "missing_button_value"], code: 1) }
+        case "--dry-run":
+            opts.dryRun = true
+        case "-h", "--help":
+            printJSONAndExit([
+                "ok": true,
+                "commands": ["status", "sidebar", "select", "new-chat", "inspect", "model", "set-model", "send", "approve"]
+            ], code: 0)
+        default:
+            printJSONAndExit(["ok": false, "error": "unknown_arg", "arg": a], code: 1)
+        }
+        i += 1
+    }
+    if opts.messageStdin {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        opts.message = String(data: data, encoding: .utf8) ?? ""
+    }
+    return opts
+}
+
+// MARK: - Element Matching
+
+func buttonInfo(_ el: AXUIElement) -> [String: Any] {
+    return [
+        "id": strAttr(el, kAXIdentifierAttribute),
+        "desc": strAttr(el, kAXDescriptionAttribute),
+        "help": strAttr(el, kAXHelpAttribute),
+        "title": strAttr(el, kAXTitleAttribute),
+        "enabled": boolAttr(el, kAXEnabledAttribute) ?? false
+    ]
+}
+
+func buttonLabel(_ el: AXUIElement) -> String {
+    let t = strAttr(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !t.isEmpty { return t }
+    let d = strAttr(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !d.isEmpty { return d }
+    return strAttr(el, kAXHelpAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func isStopButton(_ el: AXUIElement) -> Bool {
+    guard strAttr(el, kAXRoleAttribute) == "AXButton" else { return false }
+    let ident = strAttr(el, kAXIdentifierAttribute)
+    if ident == "stop_button" { return true }
+    let desc = strAttr(el, kAXDescriptionAttribute)
+    let help = strAttr(el, kAXHelpAttribute)
+    let title = strAttr(el, kAXTitleAttribute)
+    let combined = "\(desc) \(help) \(title)"
+    return combined.contains("停止回答") || combined.contains("Stop response") || title == "Stop" || desc == "Stop"
+}
+
+func isComposerMarkerButton(_ el: AXUIElement) -> Bool {
+    guard strAttr(el, kAXRoleAttribute) == "AXButton" else { return false }
+    let ident = strAttr(el, kAXIdentifierAttribute)
+    let desc = strAttr(el, kAXDescriptionAttribute)
+    if ident == "tab_stop_model_selector" || ident == "stop_button" || ident == "mic_button" { return true }
+    if desc == "附加" || desc == "Attach" { return true }
+    return false
+}
+
+func isSendButton(_ el: AXUIElement) -> Bool {
+    guard strAttr(el, kAXRoleAttribute) == "AXButton" else { return false }
+    let ident = strAttr(el, kAXIdentifierAttribute)
+    let desc = strAttr(el, kAXDescriptionAttribute)
+    let help = strAttr(el, kAXHelpAttribute)
+    let title = strAttr(el, kAXTitleAttribute)
+
+    if excludedSendIds.contains(ident) { return false }
+    for ex in excludedSendLabels {
+        if desc == ex || title == ex || help == ex || desc.hasPrefix(ex + " ") { return false }
+    }
+    if desc.contains("选择模型") || help.contains("下一个模型") || desc.contains("停止回答") { return false }
+
+    let idLower = ident.lowercased()
+    if idLower.contains("send") || idLower.contains("submit") { return true }
+    for label in [desc, help, title] where !label.isEmpty {
+        for kw in sendKeywords where label.contains(kw) { return true }
+    }
+    return false
+}
+
+func isPermissionButton(_ el: AXUIElement, inModal: Bool) -> Bool {
+    guard strAttr(el, kAXRoleAttribute) == "AXButton" else { return false }
+    guard (boolAttr(el, kAXEnabledAttribute) ?? false) else { return false }
+    let labels = [
+        strAttr(el, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines),
+        strAttr(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines),
+        strAttr(el, kAXHelpAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+    ].filter { !$0.isEmpty }
+    for label in labels {
+        for kw in permissionButtonKeywords {
+            if label == kw { return true }
+            if inModal && label.contains(kw) { return true }
+            if !inModal && label.count <= 28 && label.contains(kw) { return true }
+        }
+    }
+    return false
+}
+
+// MARK: - App & Main Window Discovery
+
+func findSettableTextArea(in el: AXUIElement, depth: Int = 0, maxDepth: Int = 6) -> AXUIElement? {
+    if depth > maxDepth { return nil }
+    let role = strAttr(el, kAXRoleAttribute)
+    if role == "AXOutline" || role == "AXRow" { return nil }
+    if role == "AXTextArea" && isAttrSettable(el, kAXValueAttribute) {
+        return el
+    }
+    for k in children(of: el) {
+        if let found = findSettableTextArea(in: k, depth: depth + 1, maxDepth: maxDepth) {
+            return found
+        }
+    }
+    return nil
+}
+
+func isMainChatWindow(_ win: AXUIElement) -> Bool {
+    guard strAttr(win, kAXSubroleAttribute) == "AXStandardWindow" else { return false }
+    let title = strAttr(win, kAXTitleAttribute)
+    if title.contains("用量限额") || title.contains("Usage limits") { return false }
+    return findSettableTextArea(in: win, depth: 0, maxDepth: 10) != nil
+}
+
+func findSidebarOutline(in win: AXUIElement) -> AXUIElement? {
+    var visited = 0
+    func walk(_ el: AXUIElement, depth: Int) -> AXUIElement? {
+        if depth > 8 || visited > 250 { return nil }
+        visited += 1
+        let role = strAttr(el, kAXRoleAttribute)
+        if role == "AXOutline" { return el }
+        if role == "AXRow" || role == "AXSheet" || role == "AXDialog" { return nil }
+        let kids = children(of: el)
+        if kids.count > 20 { return nil }
+        for k in kids {
+            if let found = walk(k, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+    return walk(win, depth: 0)
+}
+
+struct MainWindowResult {
+    let axTrusted: Bool
+    let appFound: Bool
+    let appPid: Int32
+    let appEl: AXUIElement?
+    let window: AXUIElement?
+    let title: String
+    let error: String?
+}
+
+func findGeminiMainWindow() -> MainWindowResult {
+    if !AXIsProcessTrusted() {
+        return MainWindowResult(axTrusted: false, appFound: false, appPid: 0, appEl: nil, window: nil, title: "", error: "ax_not_trusted")
+    }
+    let running = NSWorkspace.shared.runningApplications
+    let geminiApp = running.first(where: { $0.bundleIdentifier == "com.google.GeminiMacOS" })
+        ?? running.first(where: { $0.localizedName == "Gemini" })
+    guard let appInfo = geminiApp else {
+        return MainWindowResult(axTrusted: true, appFound: false, appPid: 0, appEl: nil, window: nil, title: "", error: "gemini_not_running")
+    }
+    let appEl = AXUIElementCreateApplication(appInfo.processIdentifier)
+    AXUIElementSetMessagingTimeout(appEl, 5.0)
+    guard let windows = copyAttr(appEl, kAXWindowsAttribute) as? [AXUIElement], !windows.isEmpty else {
+        return MainWindowResult(axTrusted: true, appFound: true, appPid: appInfo.processIdentifier, appEl: appEl, window: nil, title: "", error: "no_windows_found")
+    }
+    let mainWins = windows.filter { isMainChatWindow($0) }
+    if let w = mainWins.first(where: { findSidebarOutline(in: $0) != nil }) ?? mainWins.first {
+        return MainWindowResult(axTrusted: true, appFound: true, appPid: appInfo.processIdentifier, appEl: appEl, window: w, title: strAttr(w, kAXTitleAttribute), error: nil)
+    }
+    return MainWindowResult(axTrusted: true, appFound: true, appPid: appInfo.processIdentifier, appEl: appEl, window: nil, title: "", error: "main_window_not_found")
+}
+
+// MARK: - Sidebar Extraction
+
+struct SidebarItem {
+    let index: Int
+    let rowIndex: Int
+    let label: String
+    let titleClean: String
+    let status: String
+    let row: AXUIElement
+    let button: AXUIElement
+
+    func toDict() -> [String: Any] {
+        return [
+            "index": index,
+            "row_index": rowIndex,
+            "label": label,
+            "title": titleClean,
+            "status": status
+        ]
+    }
+}
+
+func parseSidebarLabel(_ raw: String) -> (titleClean: String, status: String) {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = trimmed.lowercased()
+    var status = "idle"
+    if trimmed.contains("进行中") || lower.contains("in progress") { status = "running" }
+    else if trimmed.contains("需要注意") || lower.contains("needs attention") { status = "needs_attention" }
+    else if trimmed.contains("已完成") || lower.contains("completed") { status = "completed" }
+
+    var clean = trimmed
+    let suffixes = [
+        "，进行中", "，需要注意", "，已完成",
+        ",进行中", ",需要注意", ",已完成",
+        ", in progress", ", needs attention", ", completed",
+        ", In progress", ", Needs attention", ", Completed"
+    ]
+    for sfx in suffixes where clean.hasSuffix(sfx) {
+        clean = String(clean.dropLast(sfx.count))
+        break
+    }
+    clean = clean.trimmingCharacters(in: .whitespacesAndNewlines)
+    if (clean.hasPrefix("“") && clean.hasSuffix("”")) || (clean.hasPrefix("\"") && clean.hasSuffix("\"")) {
+        clean = String(clean.dropFirst().dropLast())
+    }
+    return (clean.trimmingCharacters(in: .whitespacesAndNewlines), status)
+}
+
+func extractSidebarItems(from win: AXUIElement) -> (visible: Bool, outline: AXUIElement?, items: [SidebarItem]) {
+    guard let outline = findSidebarOutline(in: win) else { return (false, nil, []) }
+    let rows = children(of: outline).filter { strAttr($0, kAXRoleAttribute) == "AXRow" }
+    var items: [SidebarItem] = []
+
+    func findRowButtons(_ el: AXUIElement, depth: Int, out: inout [AXUIElement]) {
+        if depth > 6 { return }
+        if strAttr(el, kAXRoleAttribute) == "AXButton" { out.append(el); return }
+        for k in children(of: el) { findRowButtons(k, depth: depth + 1, out: &out) }
+    }
+
+    for (rowIdx, row) in rows.prefix(50).enumerated() {
+        var btns: [AXUIElement] = []
+        findRowButtons(row, depth: 0, out: &btns)
+        for btn in btns {
+            let acts = actions(of: btn)
+            // Real conversation rows in Gemini.app always expose AXShowMenu + AXPress
+            if !acts.contains("AXShowMenu") { continue }
+            let desc = strAttr(btn, kAXDescriptionAttribute)
+            let title = strAttr(btn, kAXTitleAttribute)
+            let raw = !desc.isEmpty ? desc : title
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || sidebarNavSkipLabels.contains(trimmed) { continue }
+            if trimmed.contains("按任务状态过滤对话") || trimmed.hasPrefix("Filter ") { continue }
+            let parsed = parseSidebarLabel(trimmed)
+            if !parsed.titleClean.isEmpty {
+                items.append(SidebarItem(
+                    index: items.count + 1,
+                    rowIndex: rowIdx,
+                    label: trimmed,
+                    titleClean: parsed.titleClean,
+                    status: parsed.status,
+                    row: row,
+                    button: btn
+                ))
+                break
+            }
+        }
+    }
+    return (true, outline, items)
+}
+
+// MARK: - Chat & Composer Inspection
+
+struct PermMatch {
+    let element: AXUIElement
+    let info: [String: Any]
+    let label: String
+}
+
+struct AssistantRow {
+    let rowIndex: Int
+    let hasCopy: Bool
+    let text: String
+}
+
+struct ChatSnapshot {
+    var windowTitle: String = ""
+    var modelDesc: String = ""
+    var modelButton: AXUIElement? = nil
+    var turnScrubberDesc: String = ""
+    var composerContainer: AXUIElement? = nil
+    var inputBox: AXUIElement? = nil
+    var inputFound: Bool = false
+    var inputValSettable: Bool = false
+    var inputValueLen: Int = 0
+    var inputDesc: String = ""
+    var sendButton: AXUIElement? = nil
+    var sendButtonInfo: [String: Any]? = nil
+    var composerButtonsInfo: [[String: Any]] = []
+    var isGenerating: Bool = false
+    var sheetsCount: Int = 0
+    var permissionMatches: [PermMatch] = []
+    var permissionTexts: [String] = []
+    var hasPermissionPrompt: Bool = false
+    var totalChatRows: Int = 0
+    var userCount: Int = 0
+    var assistantCount: Int = 0
+    var lastAssistantHasCopy: Bool = false
+    var lastAssistantText: String = ""
+    var lastUserText: String = ""
+
+    func toDict() -> [String: Any] {
+        let inputDict: [String: Any] = [
+            "found": inputFound,
+            "val_settable": inputValSettable,
+            "current_value_len": inputValueLen,
+            "desc": inputDesc
+        ]
+        return [
+            "window_title": windowTitle,
+            "model_desc": modelDesc,
+            "turn_scrubber": turnScrubberDesc,
+            "is_generating": isGenerating,
+            "sheets_count": sheetsCount,
+            "has_permission_prompt": hasPermissionPrompt,
+            "permission_buttons": permissionMatches.map { $0.info },
+            "permission_texts": permissionTexts,
+            "input_box": inputDict,
+            "send_button": sendButtonInfo ?? NSNull(),
+            "composer_buttons": composerButtonsInfo,
+            "total_chat_rows": totalChatRows,
+            "user_count": userCount,
+            "assistant_count": assistantCount,
+            "last_assistant_has_copy": lastAssistantHasCopy,
+            "last_assistant_text": lastAssistantText,
+            "last_user_text": lastUserText
+        ]
+    }
+}
+
+func findComposerInContainer(_ container: AXUIElement) -> (AXUIElement, [AXUIElement])? {
+    let kids = children(of: container)
+    var hasMarker = false
+    var directButtons: [AXUIElement] = []
+    var inputArea: AXUIElement? = nil
+
+    for k in kids {
+        let kr = strAttr(k, kAXRoleAttribute)
+        if kr == "AXButton" {
+            directButtons.append(k)
+            if isComposerMarkerButton(k) { hasMarker = true }
+        } else if kr == "AXScrollArea" {
+            if inputArea == nil, let ta = findSettableTextArea(in: k, depth: 1, maxDepth: 3) {
+                inputArea = ta
+            }
+        } else if kr == "AXTextArea" && isAttrSettable(k, kAXValueAttribute) {
+            if inputArea == nil { inputArea = k }
+        }
+    }
+    if hasMarker, let ta = inputArea {
+        return (ta, directButtons)
+    }
+    return nil
+}
+
+func scanPermissions(in el: AXUIElement, inModal: Bool, depth: Int, maxDepth: Int, matches: inout [PermMatch], texts: inout [String], seen: inout Set<String>, checkTexts: Bool) {
+    if depth > maxDepth { return }
+    let role = strAttr(el, kAXRoleAttribute)
+    if role == "AXButton" && isPermissionButton(el, inModal: inModal) {
+        let info = buttonInfo(el)
+        let lbl = buttonLabel(el)
+        let key = "\(info["id"] ?? "")|\(lbl)"
+        if !seen.contains(key) {
+            seen.insert(key)
+            matches.append(PermMatch(element: el, info: info, label: lbl))
+        }
+    }
+    if checkTexts && (role == "AXStaticText" || role == "AXTextArea" || role == "AXHeading") {
+        let combined = "\(strAttr(el, kAXValueAttribute)) \(strAttr(el, kAXDescriptionAttribute))"
+        for kw in permissionTextKeywords where combined.contains(kw) {
+            let snippet = String(combined.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
+            if !texts.contains(snippet) { texts.append(snippet) }
+        }
+    }
+    for k in children(of: el) {
+        scanPermissions(in: k, inModal: inModal, depth: depth + 1, maxDepth: maxDepth, matches: &matches, texts: &texts, seen: &seen, checkTexts: checkTexts)
+    }
+}
+
+func isDisclaimer(_ text: String) -> Bool {
+    for kw in disclaimerKeywords where text.contains(kw) { return true }
+    return false
+}
+
+func parseChatRow(_ row: AXUIElement, rowIndex: Int) -> (isUser: Bool, userText: String, assistant: AssistantRow?) {
+    var heading = ""
+    var hasCopy = false
+    var fullDesc = ""
+    var textAreas: [String] = []
+
+    func walk(_ el: AXUIElement, depth: Int) {
+        if depth > 10 { return }
+        let role = strAttr(el, kAXRoleAttribute)
+        let ident = strAttr(el, kAXIdentifierAttribute)
+        let desc = strAttr(el, kAXDescriptionAttribute)
+
+        if role == "AXHeading" && heading.isEmpty {
+            let candidate = !desc.isEmpty ? desc : strAttr(el, kAXValueAttribute)
+            if !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                heading = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if role == "AXButton" && ident == "copy-button" {
+            let lower = desc.lowercased()
+            if desc.contains("复制回答") || lower.contains("copy response") || desc == "复制" || lower == "copy" {
+                hasCopy = true
+            }
+        }
+        if role == "AXGroup" && !desc.isEmpty && !isDisclaimer(desc) && desc.count > fullDesc.count {
+            fullDesc = desc
+        }
+        if role == "AXTextArea" {
+            let v = strAttr(el, kAXValueAttribute)
+                .replacingOccurrences(of: "\u{fffc}", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !v.isEmpty && !isDisclaimer(v) {
+                textAreas.append(v)
+            }
+        }
+        for k in children(of: el) { walk(k, depth: depth + 1) }
+    }
+
+    walk(row, depth: 0)
+
+    if !heading.isEmpty && !hasCopy && fullDesc.isEmpty && textAreas.isEmpty {
+        return (true, heading, nil)
+    }
+    let bestText = !fullDesc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ? fullDesc.trimmingCharacters(in: .whitespacesAndNewlines)
+        : textAreas.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+
+    if hasCopy || (!bestText.isEmpty && !isDisclaimer(bestText)) {
+        return (false, "", AssistantRow(rowIndex: rowIndex, hasCopy: hasCopy, text: bestText))
+    }
+    return (false, "", nil)
+}
+
+func inspectChatWindow(_ win: AXUIElement) -> ChatSnapshot {
+    var snap = ChatSnapshot()
+    snap.windowTitle = strAttr(win, kAXTitleAttribute)
+
+    if let sheets = copyAttr(win, "AXSheets") as? [AXUIElement], !sheets.isEmpty {
+        snap.sheetsCount += sheets.count
+    }
+
+    var visited = 0
+    var chatRows: [AXUIElement] = []
+    var modalElements: [AXUIElement] = []
+    var permMatches: [PermMatch] = []
+    var permTexts: [String] = []
+    var seenPerm = Set<String>()
+    var sawStop = false
+
+    func walk(_ el: AXUIElement, depth: Int, inTableRow: Bool) {
+        if depth > 12 || visited > 700 { return }
+        visited += 1
+
+        let role = strAttr(el, kAXRoleAttribute)
+        let subrole = strAttr(el, kAXSubroleAttribute)
+        let ident = strAttr(el, kAXIdentifierAttribute)
+
+        if role == "AXOutline" { return }
+        if role == "AXSheet" || role == "AXDialog" {
+            snap.sheetsCount += 1
+            modalElements.append(el)
+            return
+        }
+        if ident == "chat.turnNavigationScrubber" && snap.turnScrubberDesc.isEmpty {
+            snap.turnScrubberDesc = strAttr(el, kAXDescriptionAttribute)
+        }
+        if ident == "tab_stop_model_selector" && snap.modelButton == nil {
+            snap.modelButton = el
+            snap.modelDesc = strAttr(el, kAXDescriptionAttribute)
+        }
+        if !inTableRow && role == "AXButton" && isStopButton(el) {
+            sawStop = true
+        }
+
+        let kids = children(of: el)
+
+        // Chat rows container
+        if chatRows.isEmpty && !kids.isEmpty {
+            let rows = kids.filter {
+                strAttr($0, kAXRoleAttribute) == "AXRow" && strAttr($0, kAXSubroleAttribute) == "AXTableRow"
+            }
+            if !rows.isEmpty {
+                chatRows = rows
+                return
+            }
+        }
+
+        // Composer container: works for BOTH AXGroup (existing chat) and AXScrollArea (new chat)!
+        if !inTableRow && (role == "AXGroup" || role == "AXScrollArea") && snap.composerContainer == nil {
+            if let (ta, directBtns) = findComposerInContainer(el) {
+                snap.composerContainer = el
+                snap.inputBox = ta
+                snap.inputFound = true
+                snap.inputValSettable = isAttrSettable(ta, kAXValueAttribute)
+                snap.inputValueLen = strAttr(ta, kAXValueAttribute).count
+                snap.inputDesc = strAttr(ta, kAXDescriptionAttribute)
+                snap.composerButtonsInfo = directBtns.map { buttonInfo($0) }
+                for btn in directBtns {
+                    if isStopButton(btn) { sawStop = true }
+                    if strAttr(btn, kAXIdentifierAttribute) == "tab_stop_model_selector" && snap.modelButton == nil {
+                        snap.modelButton = btn
+                        snap.modelDesc = strAttr(btn, kAXDescriptionAttribute)
+                    }
+                    if isSendButton(btn) && snap.sendButton == nil {
+                        snap.sendButton = btn
+                        snap.sendButtonInfo = buttonInfo(btn)
+                    }
+                }
+                for k in kids where strAttr(k, kAXRoleAttribute) != "AXScrollArea" {
+                    scanPermissions(in: k, inModal: false, depth: 0, maxDepth: 4, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: false)
+                }
+            }
+        }
+
+        if role == "AXPopover" || subrole == "AXDialog" || subrole == "AXSystemDialog" {
+            modalElements.append(el)
+            return
+        }
+
+        let nextInRow = inTableRow || (role == "AXRow" && subrole == "AXTableRow")
+        for k in kids {
+            walk(k, depth: depth + 1, inTableRow: nextInRow)
+        }
+    }
+
+    walk(win, depth: 0, inTableRow: false)
+
+    if !snap.inputFound, let fallbackTa = findSettableTextArea(in: win, depth: 0, maxDepth: 10) {
+        snap.inputBox = fallbackTa
+        snap.inputFound = true
+        snap.inputValSettable = isAttrSettable(fallbackTa, kAXValueAttribute)
+        snap.inputValueLen = strAttr(fallbackTa, kAXValueAttribute).count
+        snap.inputDesc = strAttr(fallbackTa, kAXDescriptionAttribute)
+    }
+
+    snap.isGenerating = sawStop
+    snap.totalChatRows = chatRows.count
+
+    var lastAssistant: AssistantRow? = nil
+    for (idx, row) in chatRows.enumerated() {
+        let parsed = parseChatRow(row, rowIndex: idx)
+        if parsed.isUser {
+            snap.userCount += 1
+            snap.lastUserText = parsed.userText
+        } else if let a = parsed.assistant {
+            snap.assistantCount += 1
+            lastAssistant = a
+        }
+    }
+    if let la = lastAssistant {
+        snap.lastAssistantHasCopy = la.hasCopy
+        snap.lastAssistantText = la.text
+    }
+
+    if let sheets = copyAttr(win, "AXSheets") as? [AXUIElement] {
+        for s in sheets {
+            scanPermissions(in: s, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true)
+        }
+    }
+    for m in modalElements {
+        scanPermissions(in: m, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true)
+    }
+    for (idx, row) in chatRows.suffix(3).enumerated() {
+        let checkTexts = idx >= max(0, min(3, chatRows.count) - 2)
+        scanPermissions(in: row, inModal: false, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: checkTexts)
+    }
+    snap.permissionMatches = permMatches
+    snap.permissionTexts = permTexts
+    snap.hasPermissionPrompt = (snap.sheetsCount > 0 || !permMatches.isEmpty || !permTexts.isEmpty)
+    return snap
+}
+
+func findSendButtonNow(in container: AXUIElement) -> (AXUIElement?, [[String: Any]]) {
+    let directBtns = children(of: container).filter { strAttr($0, kAXRoleAttribute) == "AXButton" }
+    let infos = directBtns.map { buttonInfo($0) }
+    for btn in directBtns where isSendButton(btn) {
+        return (btn, infos)
+    }
+    return (nil, infos)
+}
+
+func findPopovers(in win: AXUIElement) -> [AXUIElement] {
+    var out: [AXUIElement] = []
+    func walk(_ el: AXUIElement, depth: Int) {
+        if depth > 12 { return }
+        let r = strAttr(el, kAXRoleAttribute)
+        if r == "AXOutline" || (r == "AXRow" && strAttr(el, kAXSubroleAttribute) == "AXTableRow") { return }
+        if r == "AXPopover" { out.append(el); return }
+        for k in children(of: el) { walk(k, depth: depth + 1) }
+    }
+    walk(win, depth: 0)
+    return out
+}
+
+func findButtonInSubtree(_ el: AXUIElement, maxDepth: Int = 8, predicate: (AXUIElement, String) -> Bool) -> AXUIElement? {
+    func walk(_ node: AXUIElement, d: Int) -> AXUIElement? {
+        if d > maxDepth { return nil }
+        if strAttr(node, kAXRoleAttribute) == "AXButton" {
+            let combined = [
+                strAttr(node, kAXTitleAttribute),
+                strAttr(node, kAXDescriptionAttribute),
+                strAttr(node, kAXValueAttribute)
+            ].filter { !$0.isEmpty }.joined(separator: " ")
+            if predicate(node, combined) { return node }
+        }
+        for k in children(of: node) {
+            if let f = walk(k, d: d + 1) { return f }
+        }
+        return nil
+    }
+    return walk(el, d: 0)
+}
+
+// MARK: - Main Dispatch
+
+let opts = parseArgs()
+let mainWin = findGeminiMainWindow()
+
+if !mainWin.axTrusted {
+    printJSONAndExit(["ok": false, "ax_trusted": false, "error": "ax_not_trusted"], code: 2)
+}
+guard let win = mainWin.window else {
+    printJSONAndExit([
+        "ok": false,
+        "ax_trusted": true,
+        "app_found": mainWin.appFound,
+        "app_pid": Int(mainWin.appPid),
+        "error": mainWin.error ?? "main_window_not_found"
+    ], code: 1)
+}
+
+switch opts.command {
+case "status":
+    let snap = inspectChatWindow(win)
+    printJSONAndExit([
+        "ok": true,
+        "ax_trusted": true,
+        "app_found": true,
+        "app_pid": Int(mainWin.appPid),
+        "window_title": snap.windowTitle,
+        "model_desc": snap.modelDesc,
+        "is_generating": snap.isGenerating,
+        "has_permission_prompt": snap.hasPermissionPrompt,
+        "total_chat_rows": snap.totalChatRows,
+        "assistant_count": snap.assistantCount
+    ], code: 0)
+
+case "sidebar":
+    let (visible, _, items) = extractSidebarItems(from: win)
+    printJSONAndExit([
+        "ok": true,
+        "active_window_title": mainWin.title,
+        "sidebar_visible": visible,
+        "items": items.map { $0.toDict() }
+    ], code: 0)
+
+case "select":
+    let (visible, outlineOpt, items) = extractSidebarItems(from: win)
+    guard visible, let outline = outlineOpt else {
+        printJSONAndExit(["ok": false, "error": "sidebar_not_visible"], code: 1)
+    }
+    var chosen: SidebarItem? = nil
+    if opts.index > 0 {
+        chosen = items.first(where: { $0.index == opts.index })
+    } else if !opts.match.isEmpty {
+        let m = opts.match.trimmingCharacters(in: .whitespacesAndNewlines)
+        chosen = items.first(where: { $0.titleClean == m })
+            ?? items.first(where: { $0.titleClean.contains(m) || $0.label.contains(m) })
+    } else {
+        printJSONAndExit(["ok": false, "error": "missing_match_or_index"], code: 1)
+    }
+    guard let item = chosen else {
+        printJSONAndExit([
+            "ok": false,
+            "error": "sidebar_item_not_found",
+            "match": opts.match,
+            "index": opts.index,
+            "items": items.prefix(15).map { $0.toDict() }
+        ], code: 1)
+    }
+    if opts.dryRun {
+        printJSONAndExit(["ok": true, "dry_run": true, "would_select": item.toDict()], code: 0)
+    }
+    _ = AXUIElementSetAttributeValue(item.row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+    _ = AXUIElementSetAttributeValue(outline, kAXSelectedRowsAttribute as CFString, [item.row] as CFArray)
+    usleep(600_000)
+    var newTitle = strAttr(win, kAXTitleAttribute)
+    if !newTitle.contains(item.titleClean) {
+        _ = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
+        usleep(700_000)
+        newTitle = strAttr(win, kAXTitleAttribute)
+    }
+    printJSONAndExit([
+        "ok": true,
+        "selected": item.toDict(),
+        "window_title": newTitle
+    ], code: 0)
+
+case "new-chat":
+    let newBtn = findButtonInSubtree(win, maxDepth: 8) { _, combined in
+        combined.contains("发起新对话") || combined.lowercased().contains("new chat")
+    }
+    guard let btn = newBtn else {
+        printJSONAndExit(["ok": false, "error": "new_chat_button_not_found"], code: 1)
+    }
+    if opts.dryRun {
+        printJSONAndExit(["ok": true, "dry_run": true, "button": buttonInfo(btn)], code: 0)
+    }
+    let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+    usleep(700_000)
+    let after = inspectChatWindow(win)
+    printJSONAndExit([
+        "ok": err == .success,
+        "ax_error": Int(err.rawValue),
+        "window_title": after.windowTitle,
+        "total_chat_rows": after.totalChatRows,
+        "model_desc": after.modelDesc
+    ], code: err == .success ? 0 : 4)
+
+case "inspect":
+    let snap = inspectChatWindow(win)
+    var d = snap.toDict()
+    d["ok"] = true
+    d["ax_trusted"] = true
+    d["app_pid"] = Int(mainWin.appPid)
+    printJSONAndExit(d, code: 0)
+
+case "model":
+    let snap = inspectChatWindow(win)
+    printJSONAndExit([
+        "ok": true,
+        "model_desc": snap.modelDesc,
+        "window_title": snap.windowTitle
+    ], code: 0)
+
+case "set-model":
+    let snap = inspectChatWindow(win)
+    guard let mb = snap.modelButton else {
+        printJSONAndExit(["ok": false, "error": "model_selector_not_found"], code: 1)
+    }
+    let reqModel = opts.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let reqThink = opts.thinking.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let keepModel = reqModel.isEmpty || reqModel == "keep"
+    if keepModel && reqThink.isEmpty {
+        printJSONAndExit(["ok": true, "changed": false, "model_desc": snap.modelDesc], code: 0)
+    }
+
+    func openPopover() -> AXUIElement? {
+        for _ in 0..<3 {
+            if let existing = findPopovers(in: win).first { return existing }
+            _ = AXUIElementPerformAction(mb, kAXPressAction as CFString)
+            usleep(550_000)
+            if let pop = findPopovers(in: win).first { return pop }
+            usleep(250_000)
+        }
+        return nil
+    }
+    func closePopoverIfOpen() {
+        for _ in 0..<2 {
+            if findPopovers(in: win).isEmpty { break }
+            _ = AXUIElementPerformAction(mb, kAXPressAction as CFString)
+            usleep(350_000)
+        }
+    }
+
+    var changed = false
+    if !keepModel {
+        let curDesc = strAttr(mb, kAXDescriptionAttribute).lowercased()
+        let alreadyModel: Bool = {
+            if reqModel == "auto" || reqModel == "自动" { return curDesc.hasPrefix("自动") || curDesc.hasPrefix("auto") }
+            return curDesc.contains(reqModel)
+        }()
+        if !alreadyModel {
+            guard let pop = openPopover() else {
+                printJSONAndExit(["ok": false, "error": "model_popover_not_opened"], code: 4)
+            }
+            let targetBtn = findButtonInSubtree(pop, maxDepth: 6) { _, combined in
+                let c = combined.lowercased()
+                if reqModel == "auto" || reqModel == "自动" {
+                    return combined.contains("自动") || c.contains("auto")
+                }
+                return c.contains(reqModel)
+            }
+            if let tb = targetBtn {
+                _ = AXUIElementPerformAction(tb, kAXPressAction as CFString)
+                changed = true
+                usleep(500_000)
+            } else {
+                closePopoverIfOpen()
+                printJSONAndExit(["ok": false, "error": "model_option_not_found", "requested": opts.model], code: 1)
+            }
+        }
+    }
+
+    if !reqThink.isEmpty && reqModel != "auto" && reqModel != "自动" {
+        let curDesc = strAttr(mb, kAXDescriptionAttribute)
+        let alreadyThink: Bool = {
+            switch reqThink {
+            case "low", "低": return curDesc.contains(" 低") || curDesc.lowercased().contains(" low")
+            case "medium", "中": return curDesc.contains(" 中") || curDesc.lowercased().contains(" medium")
+            case "high", "高": return curDesc.contains(" 高") || curDesc.lowercased().contains(" high")
+            default: return false
+            }
+        }()
+        if !alreadyThink {
+            guard let pop = openPopover() else {
+                printJSONAndExit(["ok": false, "error": "model_popover_not_opened_for_thinking"], code: 4)
+            }
+            let thinkTrigger = findButtonInSubtree(pop, maxDepth: 6) { _, combined in
+                combined.contains("思考等级") || combined.lowercased().contains("thinking")
+            }
+            if let trig = thinkTrigger {
+                _ = AXUIElementPerformAction(trig, kAXPressAction as CFString)
+                usleep(450_000)
+                let levelBtn = findButtonInSubtree(pop, maxDepth: 10) { _, combined in
+                    let c = combined.lowercased()
+                    switch reqThink {
+                    case "low", "低": return combined.contains("低、") || combined.contains("快速、高效") || c.hasPrefix("low")
+                    case "medium", "中": return combined.contains("中、") || combined.contains("深度适中") || c.hasPrefix("medium")
+                    case "high", "高": return combined.contains("高、") || combined.contains("超级详尽") || c.hasPrefix("high")
+                    default: return false
+                    }
+                }
+                if let lb = levelBtn {
+                    _ = AXUIElementPerformAction(lb, kAXPressAction as CFString)
+                    changed = true
+                    usleep(450_000)
+                }
+            }
+        }
+    }
+
+    closePopoverIfOpen()
+    let finalDesc = strAttr(mb, kAXDescriptionAttribute)
+    printJSONAndExit(["ok": true, "changed": changed, "model_desc": finalDesc], code: 0)
+
+case "approve":
+    let snap = inspectChatWindow(win)
+    guard !snap.permissionMatches.isEmpty else {
+        printJSONAndExit(["ok": false, "error": "no_permission_buttons"], code: 1)
+    }
+    let picked: PermMatch? = {
+        if !opts.buttonLabel.isEmpty {
+            return snap.permissionMatches.first(where: { $0.label == opts.buttonLabel || $0.label.contains(opts.buttonLabel) })
+        }
+        switch opts.approveMode.lowercased() {
+        case "always":
+            return snap.permissionMatches.first(where: { $0.label.contains("始终允许") || $0.label.lowercased().contains("always allow") })
+                ?? snap.permissionMatches.first(where: { $0.label.contains("在此对话中允许") || $0.label.lowercased().contains("this chat") })
+                ?? snap.permissionMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
+        case "deny", "reject", "none":
+            return snap.permissionMatches.first(where: { $0.label.contains("不允许") || $0.label.contains("拒绝") || $0.label.lowercased().contains("don't allow") || $0.label.lowercased().contains("deny") })
+        default: // once
+            return snap.permissionMatches.first(where: { $0.label == "允许一次" || $0.label.lowercased() == "allow once" })
+                ?? snap.permissionMatches.first(where: { $0.label == "允许" || $0.label.lowercased() == "allow" })
+                ?? snap.permissionMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
+        }
+    }()
+    guard let p = picked else {
+        printJSONAndExit([
+            "ok": false,
+            "error": "matching_permission_button_not_found",
+            "mode": opts.approveMode,
+            "available": snap.permissionMatches.map { $0.info }
+        ], code: 1)
+    }
+    if opts.dryRun {
+        printJSONAndExit(["ok": true, "dry_run": true, "would_press": p.label], code: 0)
+    }
+    let err = AXUIElementPerformAction(p.element, kAXPressAction as CFString)
+    usleep(500_000)
+    printJSONAndExit([
+        "ok": err == .success,
+        "ax_error": Int(err.rawValue),
+        "pressed": p.label
+    ], code: err == .success ? 0 : 4)
+
+case "send":
+    let trimmed = opts.message.trimmingCharacters(in: .whitespacesAndNewlines)
+    let snap = inspectChatWindow(win)
+    if snap.hasPermissionPrompt || snap.sheetsCount > 0 {
+        printJSONAndExit(["ok": false, "blocked_by": "permission_prompt_present", "inspect": snap.toDict()], code: 3)
+    }
+    if snap.isGenerating {
+        printJSONAndExit(["ok": false, "blocked_by": "is_generating", "inspect": snap.toDict()], code: 3)
+    }
+    guard snap.inputFound, snap.inputValSettable, let inputBox = snap.inputBox else {
+        printJSONAndExit(["ok": false, "blocked_by": "input_box_not_found", "inspect": snap.toDict()], code: 3)
+    }
+    if trimmed.isEmpty {
+        printJSONAndExit(["ok": false, "blocked_by": "empty_message"], code: 3)
+    }
+    if snap.inputValueLen > 0 && !opts.clearInput {
+        printJSONAndExit(["ok": false, "blocked_by": "input_box_not_empty", "current_len": snap.inputValueLen], code: 3)
+    }
+    if opts.dryRun {
+        printJSONAndExit(["ok": true, "dry_run": true, "would_send": trimmed, "inspect": snap.toDict()], code: 0)
+    }
+
+    _ = AXUIElementSetAttributeValue(inputBox, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    if snap.inputValueLen > 0 {
+        _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+        usleep(120_000)
+    }
+    let setErr = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, trimmed as CFTypeRef)
+    if setErr != .success {
+        printJSONAndExit(["ok": false, "error": "set_input_value_failed", "ax_error": Int(setErr.rawValue)], code: 4)
+    }
+    usleep(400_000)
+
+    let postSnap = inspectChatWindow(win)
+    guard let container = postSnap.composerContainer else {
+        _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+        printJSONAndExit(["ok": false, "error": "composer_container_missing_after_set"], code: 4)
+    }
+    let (sendBtnOpt, btnInfos) = findSendButtonNow(in: container)
+    guard let sendBtn = sendBtnOpt, (boolAttr(sendBtn, kAXEnabledAttribute) ?? false) else {
+        _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+        printJSONAndExit(["ok": false, "error": "send_button_not_found_or_disabled", "composer_buttons": btnInfos], code: 4)
+    }
+
+    let pressErr = AXUIElementPerformAction(sendBtn, kAXPressAction as CFString)
+    if pressErr != .success {
+        printJSONAndExit(["ok": false, "error": "send_button_press_failed", "ax_error": Int(pressErr.rawValue)], code: 4)
+    }
+    usleep(800_000)
+    let verify = inspectChatWindow(win)
+    printJSONAndExit([
+        "ok": true,
+        "verified_sent": verify.isGenerating || verify.inputValueLen == 0,
+        "is_generating": verify.isGenerating,
+        "input_value_len_after": verify.inputValueLen,
+        "window_title": verify.windowTitle
+    ], code: 0)
+
+default:
+    printJSONAndExit(["ok": false, "error": "unknown_command", "command": opts.command], code: 1)
+}
