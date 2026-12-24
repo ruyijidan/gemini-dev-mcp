@@ -37,8 +37,50 @@ function loadDefaults() {
     server: process.env.GDEV_SERVER ?? userCfg.GDEV_SERVER ?? repoEnv.MCP_SERVER_NAME ?? "Airlock",
     account: process.env.GDEV_ACCOUNT ?? userCfg.GDEV_ACCOUNT ?? "1",
     mode: process.env.GDEV_MODE ?? userCfg.GDEV_MODE ?? "auto",
+    thinking: process.env.GDEV_THINKING ?? userCfg.GDEV_THINKING ?? "",
     yolo: (process.env.GDEV_YOLO ?? userCfg.GDEV_YOLO ?? "0") === "1",
   };
+}
+
+function normalizeThinking(raw) {
+  if (!raw) return "";
+  const v = String(raw).trim().toLowerCase();
+  if (["low", "l", "低", "fast"].includes(v)) return "low";
+  if (["medium", "med", "m", "中"].includes(v)) return "medium";
+  if (["high", "h", "高", "max"].includes(v)) return "high";
+  if (["default", "auto", "off", "none", "默认", "自动"].includes(v)) return "";
+  return null;
+}
+
+function normalizeModel(raw) {
+  if (!raw) return "";
+  const v = String(raw).trim().toLowerCase();
+  if (["auto", "自动"].includes(v)) return "auto";
+  if (["keep", "保持"].includes(v)) return "keep";
+  if (v === "helium") return "Helium";
+  if (v === "neon") return "Neon";
+  if (v === "carbon") return "Carbon";
+  return String(raw).trim();
+}
+
+function parseModelCommand(argText, currentMode, currentThinking) {
+  const tokens = argText.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return { showOnly: true };
+  if (tokens.length === 1) {
+    const maybeThink = normalizeThinking(tokens[0]);
+    if (maybeThink !== null && !["auto", "自动"].includes(tokens[0].toLowerCase())) {
+      return { mode: currentMode, thinking: maybeThink, thinkingOnly: true };
+    }
+    const nextMode = normalizeModel(tokens[0]);
+    const nextThinking = nextMode === "auto" || nextMode === "keep" ? "" : currentThinking;
+    return { mode: nextMode, thinking: nextThinking };
+  }
+  const nextMode = normalizeModel(tokens[0]);
+  const maybeThink = normalizeThinking(tokens[1]);
+  if (maybeThink === null) {
+    return { error: `不支持的思考等级 "${tokens[1]}"，可选：low(低) / medium(中) / high(高) / default` };
+  }
+  return { mode: nextMode, thinking: nextMode === "auto" ? "" : maybeThink };
 }
 
 function loadState() {
@@ -88,8 +130,9 @@ Options:
   --u0 / --u1                   Shortcut for -u 0 / -u 1
   -s, --server <name>           MCP connector @name to attach (default: GDEV_SERVER / MCP_SERVER_NAME / Airlock)
   --no-mention                  Send prompt without @<server> prefix
-  -m, --mode <auto|keep|name>   Gemini mode selector (default: auto when @server enabled; keep leaves UI as-is)
-  -y, --yolo                    Auto-approve tool confirmation prompts ("允许一次" / "Allow once")
+  -m, --model, --mode <name>    Gemini model/mode: auto | Helium | Neon | Carbon | keep (default: auto)
+  --thinking <low|medium|high>  Thinking level for Neon/Carbon (低 / 中 / 高)
+  -y, --yolo                    Auto-approve tool confirmation prompts ("允许一次" / "允许" / "Allow once")
   --always-allow                Auto-click "始终允许" / "Always allow" on tool prompts
   -t, --timeout <sec>           Max wait seconds per turn (default: 240)
   --close                       Close the background ego-browser gdev task space and exit
@@ -99,7 +142,7 @@ Interactive REPL commands:
   /new                          Start a new conversation
   /u0, /u1, /u <n>              Switch Google account slot (e.g. Pro <-> Ultra)
   /server <name|off>            Change or disable @<server> mention
-  /mode <auto|keep|name>        Switch Gemini mode (MCP tools require Auto/自动)
+  /model [model] [thinking]     Switch model & thinking (e.g. /model auto, /model carbon high, /model neon medium, /model high)
   /yolo                         Toggle auto-approve tool prompts
   /url                          Show current Gemini conversation URL
   /quit, /exit                  Close browser task space and exit
@@ -107,7 +150,8 @@ Interactive REPL commands:
 Environment / ~/.config/gdev/config.env:
   GDEV_SERVER   Default MCP server name (default: MCP_SERVER_NAME from .env or Airlock)
   GDEV_ACCOUNT  Default Google account index (default: 1)
-  GDEV_MODE     Default Gemini mode (default: auto; MCP requires Auto/自动)
+  GDEV_MODE     Default Gemini model/mode (default: auto; MCP requires Auto/自动)
+  GDEV_THINKING Default thinking level for Neon/Carbon (low | medium | high)
   GDEV_YOLO     Set to 1 to auto-approve tool prompts by default
 `);
 }
@@ -120,7 +164,8 @@ function parseArgs(argv) {
     forceNew: false,
     account: defaults.account,
     server: defaults.server,
-    mode: defaults.mode,
+    mode: normalizeModel(defaults.mode || "auto"),
+    thinking: normalizeThinking(defaults.thinking) || "",
     noMention: false,
     yolo: defaults.yolo,
     alwaysAllow: false,
@@ -142,7 +187,15 @@ function parseArgs(argv) {
     else if (a === "--u1") opts.account = "1";
     else if ((a === "-u" || a === "--account") && i + 1 < argv.length) opts.account = argv[++i];
     else if ((a === "-s" || a === "--server") && i + 1 < argv.length) opts.server = argv[++i];
-    else if ((a === "-m" || a === "--mode") && i + 1 < argv.length) opts.mode = argv[++i];
+    else if ((a === "-m" || a === "--mode" || a === "--model") && i + 1 < argv.length) opts.mode = normalizeModel(argv[++i]);
+    else if ((a === "--thinking" || a === "--effort") && i + 1 < argv.length) {
+      const t = normalizeThinking(argv[++i]);
+      if (t === null) {
+        console.error("Invalid --thinking value. Use: low | medium | high | default");
+        process.exit(2);
+      }
+      opts.thinking = t;
+    }
     else if ((a === "-t" || a === "--timeout") && i + 1 < argv.length) opts.timeoutSec = Number(argv[++i]) || 240;
     else if ((a === "-p" || a === "--prompt") && i + 1 < argv.length) rest.push(argv[++i]);
     else if (a.startsWith("-")) {
@@ -196,47 +249,115 @@ console.log("__GDEV_JSON__" + JSON.stringify({ closed: !!found }));
 
 // Serialized via .toString() and executed inside ego-browser nodejs runtime.
 // Must remain self-contained (no references to outer module scope).
-async function ensureGeminiMode(page, requestedMode) {
-  if (!requestedMode || requestedMode.toLowerCase() === "keep") return null;
+async function ensureGeminiMode(page, requestedMode, requestedThinking) {
+  if (!requestedMode || requestedMode.toLowerCase() === "keep") return { mode: "keep", thinking: "" };
   const wantAuto = /^(auto|自动)$/i.test(requestedMode);
-  const currentBtn = await page.evaluate(() => {
-    const names = ["自动", "Auto", "Neon", "Carbon", "Helium", "Fast", "Thinking", "Pro"];
-    for (const b of document.querySelectorAll("button")) {
-      const txt = (b.innerText || "").replace(/\s+/g, " ").trim();
-      const hit = names.find((n) => txt === n || txt.startsWith(n + " "));
-      if (hit) return { text: txt, matched: hit };
-    }
-    return null;
-  });
-  if (!currentBtn) return null;
-  if (wantAuto && /^(自动|Auto)$/i.test(currentBtn.matched)) return currentBtn.matched;
-  if (!wantAuto && currentBtn.text.toLowerCase().includes(requestedMode.toLowerCase())) return currentBtn.matched;
 
-  try {
-    await page.click(`loc=role:button[name*="${currentBtn.matched}"]`, { timeout: 2000 });
-    await page.waitForTimeout(500);
-    const switched = await page.evaluate(({ target, isAuto }) => {
-      const items = [
-        ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item'),
-      ];
-      const hit = items.find((el) => {
-        const t = (el.innerText || "").replace(/\s+/g, " ").trim();
-        if (isAuto) return /^(自动|Auto)\b/i.test(t) || t.includes("自动 根据需求");
-        return t.toLowerCase().includes(target.toLowerCase());
-      });
-      if (hit) {
-        hit.click();
-        return (hit.innerText || "").replace(/\s+/g, " ").trim();
+  async function findModeButton() {
+    return await page.evaluate(() => {
+      const names = ["自动", "Auto", "Neon", "Carbon", "Helium", "Fast", "Thinking", "Pro"];
+      for (const b of document.querySelectorAll("button")) {
+        const txt = (b.innerText || "").replace(/\s+/g, " ").trim();
+        const hit = names.find((n) => txt === n || txt.startsWith(n + " "));
+        if (hit) return { text: txt, matched: hit };
       }
       return null;
-    }, { target: requestedMode, isAuto: wantAuto });
-    if (switched) {
-      await page.waitForTimeout(600);
-      return switched;
+    });
+  }
+
+  let currentBtn = await findModeButton();
+  if (!currentBtn) return { mode: null, thinking: "" };
+
+  let activeMode = currentBtn.matched;
+  const alreadyMatches = wantAuto
+    ? /^(自动|Auto)$/i.test(currentBtn.matched)
+    : currentBtn.text.toLowerCase().includes(requestedMode.toLowerCase());
+
+  if (!alreadyMatches) {
+    try {
+      await page.click(`loc=role:button[name*="${currentBtn.matched}"]`, { timeout: 2000 });
+      await page.waitForTimeout(500);
+      const switched = await page.evaluate(
+        ({ target, isAuto }) => {
+          const items = [
+            ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item'),
+          ].filter((el) => el.offsetParent !== null);
+          const hit = items.find((el) => {
+            const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+            if (isAuto) return /^(自动|Auto)\b/i.test(t) || t.includes("自动 根据需求");
+            return t.toLowerCase().includes(target.toLowerCase());
+          });
+          if (hit) {
+            hit.click();
+            return (hit.innerText || "").replace(/\s+/g, " ").trim();
+          }
+          return null;
+        },
+        { target: requestedMode, isAuto: wantAuto }
+      );
+      if (switched) {
+        activeMode = switched;
+        await page.waitForTimeout(700);
+      } else {
+        await page.keyboard.press("Escape");
+      }
+    } catch {}
+  }
+
+  let activeThinking = "";
+  if (requestedThinking && !wantAuto) {
+    currentBtn = await findModeButton();
+    if (currentBtn) {
+      try {
+        await page.click(`loc=role:button[name*="${currentBtn.matched}"]`, { timeout: 2000 });
+        await page.waitForTimeout(500);
+        const thinkItem = await page.evaluate(() => {
+          const el = [...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button')].find(
+            (e) => e.offsetParent !== null && /思考等级|Thinking level|Thinking effort/i.test(e.innerText || "")
+          );
+          if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return null;
+          const r = el.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        });
+        if (thinkItem) {
+          await page.mouse.move(thinkItem.x, thinkItem.y);
+          await page.waitForTimeout(450);
+          await page.mouse.click(thinkItem.x, thinkItem.y);
+          await page.waitForTimeout(600);
+          const pickedThink = await page.evaluate((level) => {
+            const patterns = {
+              low: /(^|\s)(低|Low)(\s|$)|快速、高效/i,
+              medium: /(^|\s)(中|Medium)(\s|$)|深度适中/i,
+              high: /(^|\s)(高|High)(\s|$)|超级详尽/i,
+            };
+            const re = patterns[level];
+            if (!re) return null;
+            const items = [...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item')].filter(
+              (el) => el.offsetParent !== null
+            );
+            const hit = items.find((el) => re.test((el.innerText || "").replace(/\s+/g, " ").trim()));
+            if (hit) {
+              hit.click();
+              return (hit.innerText || "").replace(/\s+/g, " ").trim();
+            }
+            return null;
+          }, requestedThinking);
+          if (pickedThink) {
+            activeThinking = pickedThink;
+            await page.waitForTimeout(500);
+          } else {
+            await page.keyboard.press("Escape");
+          }
+        } else {
+          await page.keyboard.press("Escape");
+        }
+      } catch {
+        try { await page.keyboard.press("Escape"); } catch {}
+      }
     }
-    await page.keyboard.press("Escape");
-  } catch {}
-  return currentBtn.matched;
+  }
+
+  return { mode: activeMode, thinking: activeThinking };
 }
 
 // Serialized via .toString() and executed inside ego-browser nodejs runtime.
@@ -377,7 +498,7 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
   };
 }
 
-function sendTurn({ prompt, targetUrl, account, server, attachMention, mode, approveMode, timeoutSec }) {
+function sendTurn({ prompt, targetUrl, account, server, attachMention, mode, thinking, approveMode, timeoutSec }) {
   const effectiveServer = attachMention && !prompt.trim().startsWith("@") ? server : "";
   const cfg = {
     spaceName: SPACE_NAME,
@@ -385,6 +506,7 @@ function sendTurn({ prompt, targetUrl, account, server, attachMention, mode, app
     targetUrl: targetUrl || `https://gemini.google.com/u/${account}/app`,
     server: effectiveServer,
     mode: effectiveServer && (!mode || mode === "auto") ? "auto" : mode || "keep",
+    thinking: thinking || "",
     approveMode, // "none" | "once" | "always"
     timeoutSec: Math.max(15, Math.min(timeoutSec || 240, 600)),
   };
@@ -422,7 +544,7 @@ if (normCur !== normTarget) {
   await page.waitForTimeout(1200);
 }
 
-const activeMode = await ensureGeminiMode(page, CFG.mode);
+const activeMode = await ensureGeminiMode(page, CFG.mode, CFG.thinking);
 
 const initialState = await page.evaluate(() => {
   const msgs = [...document.querySelectorAll("message-content")].map((e) => e.innerText.trim());
@@ -552,7 +674,10 @@ async function executePrompt(opts, state, rl) {
   const approveMode = opts.alwaysAllow ? "always" : opts.yolo ? "once" : "none";
   const attachMention = !opts.noMention && Boolean(opts.server);
 
-  process.stderr.write(`[gdev u${opts.account}${attachMention ? ` @${opts.server}` : ""}] 正在调用 Gemini...\n`);
+  const modelTag = opts.thinking && opts.mode !== "auto" ? `${opts.mode}/${opts.thinking}` : opts.mode;
+  process.stderr.write(
+    `[gdev u${opts.account}${attachMention ? ` @${opts.server}` : ""} ${modelTag}] 正在调用 Gemini...\n`
+  );
   let res = sendTurn({
     prompt: opts.prompt,
     targetUrl,
@@ -560,6 +685,7 @@ async function executePrompt(opts, state, rl) {
     server: opts.server,
     attachMention,
     mode: opts.mode,
+    thinking: opts.thinking,
     approveMode,
     timeoutSec: opts.timeoutSec,
   });
@@ -628,13 +754,15 @@ async function main() {
   }
 
   const activeUrl = getSavedUrl(curState, opts.account);
+  const modelDesc = opts.thinking && opts.mode !== "auto" ? `${opts.mode}/${opts.thinking}` : opts.mode;
   console.log(
-    `gdev interactive mode (account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, mode: ${opts.mode}, yolo: ${opts.yolo ? "on" : "off"}, chat: ${activeUrl ? "resumed" : "new"})`
+    `gdev interactive mode (account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, model: ${modelDesc}, yolo: ${opts.yolo ? "on" : "off"}, chat: ${activeUrl ? "resumed" : "new"})`
   );
-  console.log(`Commands: /new  /u0  /u1  /server <name|off>  /mode <auto|keep|name>  /yolo  /url  /quit\n`);
+  console.log(`Commands: /new  /u0  /u1  /server <name|off>  /model [model] [thinking]  /yolo  /url  /quit\n`);
 
   const askNext = () => {
-    const label = `gdev [u${opts.account}${!opts.noMention && opts.server ? ":@" + opts.server : ""}${opts.yolo ? ":yolo" : ""}] > `;
+    const mTag = opts.mode !== "auto" ? `:${opts.mode}${opts.thinking ? "/" + opts.thinking : ""}` : "";
+    const label = `gdev [u${opts.account}${!opts.noMention && opts.server ? ":@" + opts.server : ""}${mTag}${opts.yolo ? ":yolo" : ""}] > `;
     rl.question(label, async (line) => {
       const text = line.trim();
       if (!text) return askNext();
@@ -667,10 +795,28 @@ async function main() {
         }
         return askNext();
       }
-      if (text.startsWith("/mode")) {
-        const val = text.slice("/mode".length).trim();
-        opts.mode = val || "auto";
-        console.log(`Gemini mode preference: ${opts.mode}`);
+      if (text === "/model" || text.startsWith("/model ") || text === "/mode" || text.startsWith("/mode ")) {
+        const arg = text.replace(/^\/model|^\/mode/, "").trim();
+        const parsed = parseModelCommand(arg, opts.mode, opts.thinking);
+        if (parsed.showOnly) {
+          console.log(
+            `Current model: ${opts.mode}, thinking: ${opts.thinking || "default"}\n` +
+              `Usage: /model auto | /model helium | /model neon [low|medium|high] | /model carbon [low|medium|high] | /model low|medium|high | /model keep`
+          );
+          return askNext();
+        }
+        if (parsed.error) {
+          console.log(parsed.error);
+          return askNext();
+        }
+        opts.mode = parsed.mode;
+        opts.thinking = parsed.thinking;
+        console.log(`Model: ${opts.mode}, thinking: ${opts.thinking || "default"}`);
+        if (parsed.thinkingOnly && opts.mode === "auto") {
+          console.log("Note: 'auto' mode hides manual thinking level in Gemini UI; e.g. use '/model carbon high' or '/model neon high'.");
+        } else if (!opts.noMention && opts.server && /^(Neon|Carbon)$/i.test(opts.mode)) {
+          console.log(`Tip: Gemini web may reject @${opts.server} in ${opts.mode} mode. Use '/server off' for pure deep reasoning, and '/model auto' when calling tools.`);
+        }
         return askNext();
       }
       if (text === "/yolo") {

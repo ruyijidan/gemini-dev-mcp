@@ -104,11 +104,18 @@ ln -sf "$(pwd)/bin/gdev.mjs" /usr/local/bin/gdev
 # GDEV_SERVER=DevBox
 # GDEV_ACCOUNT=1
 
-# 1. 启动交互式 REPL（默认复用当前账号最近一条会话，仅 -n 或 /new 才新开）
+# 1. 启动交互式 REPL（默认复用当前账号最近一条会话，支持 /model、/new、/u0、/u1、/server、/yolo、/url、/quit）
 gdev
 
-# 2. 单次命令行执行（默认复用当前账号最近会话；-y 自动点「允许一次 / 允许」，--always-allow 自动点「始终允许」）
+# 交互模式内支持直接用 /model 切换模型与思考等级：
+#   /model auto               自动模式（调用 @MCP 工具必需）
+#   /model carbon high        切到 Carbon + 高思考等级（低: low / 中: medium / 高: high）
+#   /model neon medium        切到 Neon + 中思考等级
+#   /model high               仅改思考等级
+
+# 2. 单次命令行执行（支持 --model 与 --thinking；-y 自动放行工具确认）
 gdev -y "列出当前工作区项目，并检查 GPU 与磁盘使用情况"
+gdev --no-mention --model Carbon --thinking high "结合上文代码做深度架构评审"
 
 # 3. 接着继续多轮追问（默认复用同一会话；纯文本追问可加 --no-mention）
 gdev -y "针对刚才的输出给出排查建议"

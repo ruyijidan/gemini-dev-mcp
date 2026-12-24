@@ -188,14 +188,14 @@ chmod 600 ~/.config/gdev/config.env
 常用命令：
 
 ```bash
-# 交互式多轮会话（默认复用当前账号最近会话，支持 /new /u0 /u1 /server /mode /yolo /url /quit）
+# 交互式多轮会话（默认复用当前账号最近会话，支持 /model /new /u0 /u1 /server /yolo /url /quit）
 gdev
 
 # 单次执行并自动放行工具确认（默认复用当前账号最近会话，兼容「允许一次」与「允许」卡片）
 gdev -y "检查当前工作区项目和 git 分支状态"
 
-# 继续在同一对话追问（纯文本追问可加 --no-mention 更快；若要新开对话请加 -n）
-gdev -y --no-mention "把刚发现的改动总结成 PR 描述"
+# 继续在同一对话切高思考模型做深度推理（支持 --model / --thinking，或在 REPL 中用 /model carbon high）
+gdev --no-mention --model Carbon --thinking high "把刚发现的改动做深度评审并给出重构方案"
 
 # 强制新开对话或临时切换账号槽位 / 服务器名
 gdev -n --u0 -s DevBox -y "运行项目单元测试"
