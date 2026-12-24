@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 
 // gdev-ax: Native macOS Accessibility (AXUIElement) driver for Gemini.app
@@ -106,59 +107,78 @@ struct CLIOptions {
     var approveMode: String = "once"
     var buttonLabel: String = ""
     var dryRun: Bool = false
+    var viaSocket: Bool = false
+    var socketPath: String = ""
 }
 
-func parseArgs() -> CLIOptions {
+func defaultSocketPath() -> String {
+    if let env = ProcessInfo.processInfo.environment["GDEV_AX_SOCK"], !env.isEmpty {
+        return env
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".cache/gdev/ax.sock").path
+}
+
+func parseArgsList(_ rawArgs: [String], stdinOverride: String? = nil) -> (opts: CLIOptions?, error: [String: Any]?, code: Int32) {
     var opts = CLIOptions()
-    let args = Array(CommandLine.arguments.dropFirst())
-    if args.isEmpty { return opts }
-    opts.command = args[0]
+    opts.socketPath = defaultSocketPath()
+    if rawArgs.isEmpty { return (opts, nil, 0) }
+    opts.command = rawArgs[0]
     var i = 1
-    while i < args.count {
-        let a = args[i]
+    while i < rawArgs.count {
+        let a = rawArgs[i]
         switch a {
         case "--match", "-m":
-            if i + 1 < args.count { opts.match = args[i + 1]; i += 1 }
-            else { printJSONAndExit(["ok": false, "error": "missing_match_value"], code: 1) }
+            if i + 1 < rawArgs.count { opts.match = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_match_value"], 1) }
         case "--index":
-            if i + 1 < args.count, let v = Int(args[i + 1]) { opts.index = v; i += 1 }
-            else { printJSONAndExit(["ok": false, "error": "invalid_index_value"], code: 1) }
+            if i + 1 < rawArgs.count, let v = Int(rawArgs[i + 1]) { opts.index = v; i += 1 }
+            else { return (nil, ["ok": false, "error": "invalid_index_value"], 1) }
         case "--message":
-            if i + 1 < args.count { opts.message = args[i + 1]; i += 1 }
-            else { printJSONAndExit(["ok": false, "error": "missing_message_value"], code: 1) }
+            if i + 1 < rawArgs.count { opts.message = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_message_value"], 1) }
         case "--message-stdin":
             opts.messageStdin = true
         case "--clear":
             opts.clearInput = true
         case "--model":
-            if i + 1 < args.count { opts.model = args[i + 1]; i += 1 }
-            else { printJSONAndExit(["ok": false, "error": "missing_model_value"], code: 1) }
+            if i + 1 < rawArgs.count { opts.model = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_model_value"], 1) }
         case "--thinking":
-            if i + 1 < args.count { opts.thinking = args[i + 1]; i += 1 }
-            else { printJSONAndExit(["ok": false, "error": "missing_thinking_value"], code: 1) }
+            if i + 1 < rawArgs.count { opts.thinking = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_thinking_value"], 1) }
         case "--mode":
-            if i + 1 < args.count { opts.approveMode = args[i + 1]; i += 1 }
-            else { printJSONAndExit(["ok": false, "error": "missing_mode_value"], code: 1) }
+            if i + 1 < rawArgs.count { opts.approveMode = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_mode_value"], 1) }
         case "--button":
-            if i + 1 < args.count { opts.buttonLabel = args[i + 1]; i += 1 }
-            else { printJSONAndExit(["ok": false, "error": "missing_button_value"], code: 1) }
+            if i + 1 < rawArgs.count { opts.buttonLabel = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_button_value"], 1) }
+        case "--socket":
+            if i + 1 < rawArgs.count { opts.socketPath = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_socket_value"], 1) }
+        case "--via-socket":
+            opts.viaSocket = true
         case "--dry-run":
             opts.dryRun = true
         case "-h", "--help":
-            printJSONAndExit([
+            return (nil, [
                 "ok": true,
-                "commands": ["status", "sidebar", "select", "new-chat", "inspect", "model", "set-model", "send", "approve"]
-            ], code: 0)
+                "commands": ["status", "sidebar", "select", "new-chat", "inspect", "model", "set-model", "send", "approve", "--serve"]
+            ], 0)
         default:
-            printJSONAndExit(["ok": false, "error": "unknown_arg", "arg": a], code: 1)
+            return (nil, ["ok": false, "error": "unknown_arg", "arg": a], 1)
         }
         i += 1
     }
     if opts.messageStdin {
-        let data = FileHandle.standardInput.readDataToEndOfFile()
-        opts.message = String(data: data, encoding: .utf8) ?? ""
+        if let ov = stdinOverride {
+            opts.message = ov
+        } else {
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            opts.message = String(data: data, encoding: .utf8) ?? ""
+        }
     }
-    return opts
+    return (opts, nil, 0)
 }
 
 // MARK: - Element Matching
@@ -760,328 +780,522 @@ func findButtonInSubtree(_ el: AXUIElement, maxDepth: Int = 8, predicate: (AXUIE
     return walk(el, d: 0)
 }
 
-// MARK: - Main Dispatch
+// MARK: - Command Execution
 
-let opts = parseArgs()
-let mainWin = findGeminiMainWindow()
+func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
+    let mainWin = findGeminiMainWindow()
 
-if !mainWin.axTrusted {
-    printJSONAndExit(["ok": false, "ax_trusted": false, "error": "ax_not_trusted"], code: 2)
-}
-guard let win = mainWin.window else {
-    printJSONAndExit([
-        "ok": false,
-        "ax_trusted": true,
-        "app_found": mainWin.appFound,
-        "app_pid": Int(mainWin.appPid),
-        "error": mainWin.error ?? "main_window_not_found"
-    ], code: 1)
-}
-
-switch opts.command {
-case "status":
-    let snap = inspectChatWindow(win)
-    printJSONAndExit([
-        "ok": true,
-        "ax_trusted": true,
-        "app_found": true,
-        "app_pid": Int(mainWin.appPid),
-        "window_title": snap.windowTitle,
-        "model_desc": snap.modelDesc,
-        "is_generating": snap.isGenerating,
-        "has_permission_prompt": snap.hasPermissionPrompt,
-        "total_chat_rows": snap.totalChatRows,
-        "assistant_count": snap.assistantCount
-    ], code: 0)
-
-case "sidebar":
-    let (visible, _, items) = extractSidebarItems(from: win)
-    printJSONAndExit([
-        "ok": true,
-        "active_window_title": mainWin.title,
-        "sidebar_visible": visible,
-        "items": items.map { $0.toDict() }
-    ], code: 0)
-
-case "select":
-    let (visible, outlineOpt, items) = extractSidebarItems(from: win)
-    guard visible, let outline = outlineOpt else {
-        printJSONAndExit(["ok": false, "error": "sidebar_not_visible"], code: 1)
+    if !mainWin.axTrusted {
+        return (["ok": false, "ax_trusted": false, "error": "ax_not_trusted"], 2)
     }
-    var chosen: SidebarItem? = nil
-    if opts.index > 0 {
-        chosen = items.first(where: { $0.index == opts.index })
-    } else if !opts.match.isEmpty {
-        let m = opts.match.trimmingCharacters(in: .whitespacesAndNewlines)
-        chosen = items.first(where: { $0.titleClean == m })
-            ?? items.first(where: { $0.titleClean.contains(m) || $0.label.contains(m) })
-    } else {
-        printJSONAndExit(["ok": false, "error": "missing_match_or_index"], code: 1)
-    }
-    guard let item = chosen else {
-        printJSONAndExit([
+    guard let win = mainWin.window else {
+        return ([
             "ok": false,
-            "error": "sidebar_item_not_found",
-            "match": opts.match,
-            "index": opts.index,
-            "items": items.prefix(15).map { $0.toDict() }
-        ], code: 1)
+            "ax_trusted": true,
+            "app_found": mainWin.appFound,
+            "app_pid": Int(mainWin.appPid),
+            "error": mainWin.error ?? "main_window_not_found"
+        ], 1)
     }
-    if opts.dryRun {
-        printJSONAndExit(["ok": true, "dry_run": true, "would_select": item.toDict()], code: 0)
-    }
-    _ = AXUIElementSetAttributeValue(item.row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
-    _ = AXUIElementSetAttributeValue(outline, kAXSelectedRowsAttribute as CFString, [item.row] as CFArray)
-    usleep(600_000)
-    var newTitle = strAttr(win, kAXTitleAttribute)
-    if !newTitle.contains(item.titleClean) {
-        _ = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
+
+    switch opts.command {
+    case "status":
+        let snap = inspectChatWindow(win)
+        return ([
+            "ok": true,
+            "ax_trusted": true,
+            "app_found": true,
+            "app_pid": Int(mainWin.appPid),
+            "window_title": snap.windowTitle,
+            "model_desc": snap.modelDesc,
+            "is_generating": snap.isGenerating,
+            "has_permission_prompt": snap.hasPermissionPrompt,
+            "total_chat_rows": snap.totalChatRows,
+            "assistant_count": snap.assistantCount
+        ], 0)
+
+    case "sidebar":
+        let (visible, _, items) = extractSidebarItems(from: win)
+        return ([
+            "ok": true,
+            "active_window_title": mainWin.title,
+            "sidebar_visible": visible,
+            "items": items.map { $0.toDict() }
+        ], 0)
+
+    case "select":
+        let (visible, outlineOpt, items) = extractSidebarItems(from: win)
+        guard visible, let outline = outlineOpt else {
+            return (["ok": false, "error": "sidebar_not_visible"], 1)
+        }
+        var chosen: SidebarItem? = nil
+        if opts.index > 0 {
+            chosen = items.first(where: { $0.index == opts.index })
+        } else if !opts.match.isEmpty {
+            let m = opts.match.trimmingCharacters(in: .whitespacesAndNewlines)
+            chosen = items.first(where: { $0.titleClean == m })
+                ?? items.first(where: { $0.titleClean.contains(m) || $0.label.contains(m) })
+        } else {
+            return (["ok": false, "error": "missing_match_or_index"], 1)
+        }
+        guard let item = chosen else {
+            return ([
+                "ok": false,
+                "error": "sidebar_item_not_found",
+                "match": opts.match,
+                "index": opts.index,
+                "items": items.prefix(15).map { $0.toDict() }
+            ], 1)
+        }
+        if opts.dryRun {
+            return (["ok": true, "dry_run": true, "would_select": item.toDict()], 0)
+        }
+        _ = AXUIElementSetAttributeValue(item.row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(outline, kAXSelectedRowsAttribute as CFString, [item.row] as CFArray)
+        usleep(600_000)
+        var newTitle = strAttr(win, kAXTitleAttribute)
+        if !newTitle.contains(item.titleClean) {
+            _ = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
+            usleep(700_000)
+            newTitle = strAttr(win, kAXTitleAttribute)
+        }
+        return ([
+            "ok": true,
+            "selected": item.toDict(),
+            "window_title": newTitle
+        ], 0)
+
+    case "new-chat":
+        let newBtn = findButtonInSubtree(win, maxDepth: 8) { _, combined in
+            combined.contains("发起新对话") || combined.lowercased().contains("new chat")
+        }
+        guard let btn = newBtn else {
+            return (["ok": false, "error": "new_chat_button_not_found"], 1)
+        }
+        if opts.dryRun {
+            return (["ok": true, "dry_run": true, "button": buttonInfo(btn)], 0)
+        }
+        let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
         usleep(700_000)
-        newTitle = strAttr(win, kAXTitleAttribute)
-    }
-    printJSONAndExit([
-        "ok": true,
-        "selected": item.toDict(),
-        "window_title": newTitle
-    ], code: 0)
+        let after = inspectChatWindow(win)
+        return ([
+            "ok": err == .success,
+            "ax_error": Int(err.rawValue),
+            "window_title": after.windowTitle,
+            "total_chat_rows": after.totalChatRows,
+            "model_desc": after.modelDesc
+        ], err == .success ? 0 : 4)
 
-case "new-chat":
-    let newBtn = findButtonInSubtree(win, maxDepth: 8) { _, combined in
-        combined.contains("发起新对话") || combined.lowercased().contains("new chat")
-    }
-    guard let btn = newBtn else {
-        printJSONAndExit(["ok": false, "error": "new_chat_button_not_found"], code: 1)
-    }
-    if opts.dryRun {
-        printJSONAndExit(["ok": true, "dry_run": true, "button": buttonInfo(btn)], code: 0)
-    }
-    let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-    usleep(700_000)
-    let after = inspectChatWindow(win)
-    printJSONAndExit([
-        "ok": err == .success,
-        "ax_error": Int(err.rawValue),
-        "window_title": after.windowTitle,
-        "total_chat_rows": after.totalChatRows,
-        "model_desc": after.modelDesc
-    ], code: err == .success ? 0 : 4)
+    case "inspect":
+        let snap = inspectChatWindow(win)
+        var d = snap.toDict()
+        d["ok"] = true
+        d["ax_trusted"] = true
+        d["app_pid"] = Int(mainWin.appPid)
+        return (d, 0)
 
-case "inspect":
-    let snap = inspectChatWindow(win)
-    var d = snap.toDict()
-    d["ok"] = true
-    d["ax_trusted"] = true
-    d["app_pid"] = Int(mainWin.appPid)
-    printJSONAndExit(d, code: 0)
+    case "model":
+        let snap = inspectChatWindow(win)
+        return ([
+            "ok": true,
+            "model_desc": snap.modelDesc,
+            "window_title": snap.windowTitle
+        ], 0)
 
-case "model":
-    let snap = inspectChatWindow(win)
-    printJSONAndExit([
-        "ok": true,
-        "model_desc": snap.modelDesc,
-        "window_title": snap.windowTitle
-    ], code: 0)
-
-case "set-model":
-    let snap = inspectChatWindow(win)
-    guard let mb = snap.modelButton else {
-        printJSONAndExit(["ok": false, "error": "model_selector_not_found"], code: 1)
-    }
-    let reqModel = opts.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let reqThink = opts.thinking.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let keepModel = reqModel.isEmpty || reqModel == "keep"
-    if keepModel && reqThink.isEmpty {
-        printJSONAndExit(["ok": true, "changed": false, "model_desc": snap.modelDesc], code: 0)
-    }
-
-    func openPopover() -> AXUIElement? {
-        for _ in 0..<3 {
-            if let existing = findPopovers(in: win).first { return existing }
-            _ = AXUIElementPerformAction(mb, kAXPressAction as CFString)
-            usleep(550_000)
-            if let pop = findPopovers(in: win).first { return pop }
-            usleep(250_000)
+    case "set-model":
+        let snap = inspectChatWindow(win)
+        guard let mb = snap.modelButton else {
+            return (["ok": false, "error": "model_selector_not_found"], 1)
         }
-        return nil
-    }
-    func closePopoverIfOpen() {
-        for _ in 0..<2 {
-            if findPopovers(in: win).isEmpty { break }
-            _ = AXUIElementPerformAction(mb, kAXPressAction as CFString)
-            usleep(350_000)
+        let reqModel = opts.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let reqThink = opts.thinking.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let keepModel = reqModel.isEmpty || reqModel == "keep"
+        if keepModel && reqThink.isEmpty {
+            return (["ok": true, "changed": false, "model_desc": snap.modelDesc], 0)
         }
-    }
 
-    var changed = false
-    if !keepModel {
-        let curDesc = strAttr(mb, kAXDescriptionAttribute).lowercased()
-        let alreadyModel: Bool = {
-            if reqModel == "auto" || reqModel == "自动" { return curDesc.hasPrefix("自动") || curDesc.hasPrefix("auto") }
-            return curDesc.contains(reqModel)
-        }()
-        if !alreadyModel {
-            guard let pop = openPopover() else {
-                printJSONAndExit(["ok": false, "error": "model_popover_not_opened"], code: 4)
+        func openPopover() -> AXUIElement? {
+            for _ in 0..<3 {
+                if let existing = findPopovers(in: win).first { return existing }
+                _ = AXUIElementPerformAction(mb, kAXPressAction as CFString)
+                usleep(550_000)
+                if let pop = findPopovers(in: win).first { return pop }
+                usleep(250_000)
             }
-            let targetBtn = findButtonInSubtree(pop, maxDepth: 6) { _, combined in
-                let c = combined.lowercased()
-                if reqModel == "auto" || reqModel == "自动" {
-                    return combined.contains("自动") || c.contains("auto")
+            return nil
+        }
+        func closePopoverIfOpen() {
+            for _ in 0..<2 {
+                if findPopovers(in: win).isEmpty { break }
+                _ = AXUIElementPerformAction(mb, kAXPressAction as CFString)
+                usleep(350_000)
+            }
+        }
+
+        var changed = false
+        if !keepModel {
+            let curDesc = strAttr(mb, kAXDescriptionAttribute).lowercased()
+            let alreadyModel: Bool = {
+                if reqModel == "auto" || reqModel == "自动" { return curDesc.hasPrefix("自动") || curDesc.hasPrefix("auto") }
+                return curDesc.contains(reqModel)
+            }()
+            if !alreadyModel {
+                guard let pop = openPopover() else {
+                    return (["ok": false, "error": "model_popover_not_opened"], 4)
                 }
-                return c.contains(reqModel)
-            }
-            if let tb = targetBtn {
-                _ = AXUIElementPerformAction(tb, kAXPressAction as CFString)
-                changed = true
-                usleep(500_000)
-            } else {
-                closePopoverIfOpen()
-                printJSONAndExit(["ok": false, "error": "model_option_not_found", "requested": opts.model], code: 1)
+                let targetBtn = findButtonInSubtree(pop, maxDepth: 6) { _, combined in
+                    let c = combined.lowercased()
+                    if reqModel == "auto" || reqModel == "自动" {
+                        return combined.contains("自动") || c.contains("auto")
+                    }
+                    return c.contains(reqModel)
+                }
+                if let tb = targetBtn {
+                    _ = AXUIElementPerformAction(tb, kAXPressAction as CFString)
+                    changed = true
+                    usleep(500_000)
+                } else {
+                    closePopoverIfOpen()
+                    return (["ok": false, "error": "model_option_not_found", "requested": opts.model], 1)
+                }
             }
         }
-    }
 
-    if !reqThink.isEmpty && reqModel != "auto" && reqModel != "自动" {
-        let curDesc = strAttr(mb, kAXDescriptionAttribute)
-        let alreadyThink: Bool = {
-            switch reqThink {
-            case "low", "低": return curDesc.contains(" 低") || curDesc.lowercased().contains(" low")
-            case "medium", "中": return curDesc.contains(" 中") || curDesc.lowercased().contains(" medium")
-            case "high", "高": return curDesc.contains(" 高") || curDesc.lowercased().contains(" high")
-            default: return false
-            }
-        }()
-        if !alreadyThink {
-            guard let pop = openPopover() else {
-                printJSONAndExit(["ok": false, "error": "model_popover_not_opened_for_thinking"], code: 4)
-            }
-            let thinkTrigger = findButtonInSubtree(pop, maxDepth: 6) { _, combined in
-                combined.contains("思考等级") || combined.lowercased().contains("thinking")
-            }
-            if let trig = thinkTrigger {
-                _ = AXUIElementPerformAction(trig, kAXPressAction as CFString)
-                usleep(450_000)
-                let levelBtn = findButtonInSubtree(pop, maxDepth: 10) { _, combined in
-                    let c = combined.lowercased()
-                    switch reqThink {
-                    case "low", "低": return combined.contains("低、") || combined.contains("快速、高效") || c.hasPrefix("low")
-                    case "medium", "中": return combined.contains("中、") || combined.contains("深度适中") || c.hasPrefix("medium")
-                    case "high", "高": return combined.contains("高、") || combined.contains("超级详尽") || c.hasPrefix("high")
-                    default: return false
+        if !reqThink.isEmpty && reqModel != "auto" && reqModel != "自动" {
+            let curDesc = strAttr(mb, kAXDescriptionAttribute)
+            let alreadyThink: Bool = {
+                switch reqThink {
+                case "low", "低": return curDesc.contains(" 低") || curDesc.lowercased().contains(" low")
+                case "medium", "中": return curDesc.contains(" 中") || curDesc.lowercased().contains(" medium")
+                case "high", "高": return curDesc.contains(" 高") || curDesc.lowercased().contains(" high")
+                default: return false
+                }
+            }()
+            if !alreadyThink {
+                guard let pop = openPopover() else {
+                    return (["ok": false, "error": "model_popover_not_opened_for_thinking"], 4)
+                }
+                let thinkTrigger = findButtonInSubtree(pop, maxDepth: 6) { _, combined in
+                    combined.contains("思考等级") || combined.lowercased().contains("thinking")
+                }
+                if let trig = thinkTrigger {
+                    _ = AXUIElementPerformAction(trig, kAXPressAction as CFString)
+                    usleep(450_000)
+                    let levelBtn = findButtonInSubtree(pop, maxDepth: 10) { _, combined in
+                        let c = combined.lowercased()
+                        switch reqThink {
+                        case "low", "低": return combined.contains("低、") || combined.contains("快速、高效") || c.hasPrefix("low")
+                        case "medium", "中": return combined.contains("中、") || combined.contains("深度适中") || c.hasPrefix("medium")
+                        case "high", "高": return combined.contains("高、") || combined.contains("超级详尽") || c.hasPrefix("high")
+                        default: return false
+                        }
+                    }
+                    if let lb = levelBtn {
+                        _ = AXUIElementPerformAction(lb, kAXPressAction as CFString)
+                        changed = true
+                        usleep(450_000)
                     }
                 }
-                if let lb = levelBtn {
-                    _ = AXUIElementPerformAction(lb, kAXPressAction as CFString)
-                    changed = true
-                    usleep(450_000)
-                }
             }
         }
-    }
 
-    closePopoverIfOpen()
-    let finalDesc = strAttr(mb, kAXDescriptionAttribute)
-    printJSONAndExit(["ok": true, "changed": changed, "model_desc": finalDesc], code: 0)
+        closePopoverIfOpen()
+        let finalDesc = strAttr(mb, kAXDescriptionAttribute)
+        return (["ok": true, "changed": changed, "model_desc": finalDesc], 0)
 
-case "approve":
-    let snap = inspectChatWindow(win)
-    guard !snap.permissionMatches.isEmpty else {
-        printJSONAndExit(["ok": false, "error": "no_permission_buttons"], code: 1)
-    }
-    let picked: PermMatch? = {
-        if !opts.buttonLabel.isEmpty {
-            return snap.permissionMatches.first(where: { $0.label == opts.buttonLabel || $0.label.contains(opts.buttonLabel) })
+    case "approve":
+        let snap = inspectChatWindow(win)
+        guard !snap.permissionMatches.isEmpty else {
+            return (["ok": false, "error": "no_permission_buttons"], 1)
         }
-        switch opts.approveMode.lowercased() {
-        case "always":
-            return snap.permissionMatches.first(where: { $0.label.contains("始终允许") || $0.label.lowercased().contains("always allow") })
-                ?? snap.permissionMatches.first(where: { $0.label.contains("在此对话中允许") || $0.label.lowercased().contains("this chat") })
-                ?? snap.permissionMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
-        case "deny", "reject", "none":
-            return snap.permissionMatches.first(where: { $0.label.contains("不允许") || $0.label.contains("拒绝") || $0.label.lowercased().contains("don't allow") || $0.label.lowercased().contains("deny") })
-        default: // once
-            return snap.permissionMatches.first(where: { $0.label == "允许一次" || $0.label.lowercased() == "allow once" })
-                ?? snap.permissionMatches.first(where: { $0.label == "允许" || $0.label.lowercased() == "allow" })
-                ?? snap.permissionMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
+        let picked: PermMatch? = {
+            if !opts.buttonLabel.isEmpty {
+                return snap.permissionMatches.first(where: { $0.label == opts.buttonLabel || $0.label.contains(opts.buttonLabel) })
+            }
+            switch opts.approveMode.lowercased() {
+            case "always":
+                return snap.permissionMatches.first(where: { $0.label.contains("始终允许") || $0.label.lowercased().contains("always allow") })
+                    ?? snap.permissionMatches.first(where: { $0.label.contains("在此对话中允许") || $0.label.lowercased().contains("this chat") })
+                    ?? snap.permissionMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
+            case "deny", "reject", "none":
+                return snap.permissionMatches.first(where: { $0.label.contains("不允许") || $0.label.contains("拒绝") || $0.label.lowercased().contains("don't allow") || $0.label.lowercased().contains("deny") })
+            default:
+                return snap.permissionMatches.first(where: { $0.label == "允许一次" || $0.label.lowercased() == "allow once" })
+                    ?? snap.permissionMatches.first(where: { $0.label == "允许" || $0.label.lowercased() == "allow" })
+                    ?? snap.permissionMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
+            }
+        }()
+        guard let p = picked else {
+            return ([
+                "ok": false,
+                "error": "matching_permission_button_not_found",
+                "mode": opts.approveMode,
+                "available": snap.permissionMatches.map { $0.info }
+            ], 1)
         }
-    }()
-    guard let p = picked else {
-        printJSONAndExit([
-            "ok": false,
-            "error": "matching_permission_button_not_found",
-            "mode": opts.approveMode,
-            "available": snap.permissionMatches.map { $0.info }
-        ], code: 1)
-    }
-    if opts.dryRun {
-        printJSONAndExit(["ok": true, "dry_run": true, "would_press": p.label], code: 0)
-    }
-    let err = AXUIElementPerformAction(p.element, kAXPressAction as CFString)
-    usleep(500_000)
-    printJSONAndExit([
-        "ok": err == .success,
-        "ax_error": Int(err.rawValue),
-        "pressed": p.label
-    ], code: err == .success ? 0 : 4)
+        if opts.dryRun {
+            return (["ok": true, "dry_run": true, "would_press": p.label], 0)
+        }
+        let err = AXUIElementPerformAction(p.element, kAXPressAction as CFString)
+        usleep(500_000)
+        return ([
+            "ok": err == .success,
+            "ax_error": Int(err.rawValue),
+            "pressed": p.label
+        ], err == .success ? 0 : 4)
 
-case "send":
-    let trimmed = opts.message.trimmingCharacters(in: .whitespacesAndNewlines)
-    let snap = inspectChatWindow(win)
-    if snap.hasPermissionPrompt || snap.sheetsCount > 0 {
-        printJSONAndExit(["ok": false, "blocked_by": "permission_prompt_present", "inspect": snap.toDict()], code: 3)
-    }
-    if snap.isGenerating {
-        printJSONAndExit(["ok": false, "blocked_by": "is_generating", "inspect": snap.toDict()], code: 3)
-    }
-    guard snap.inputFound, snap.inputValSettable, let inputBox = snap.inputBox else {
-        printJSONAndExit(["ok": false, "blocked_by": "input_box_not_found", "inspect": snap.toDict()], code: 3)
-    }
-    if trimmed.isEmpty {
-        printJSONAndExit(["ok": false, "blocked_by": "empty_message"], code: 3)
-    }
-    if snap.inputValueLen > 0 && !opts.clearInput {
-        printJSONAndExit(["ok": false, "blocked_by": "input_box_not_empty", "current_len": snap.inputValueLen], code: 3)
-    }
-    if opts.dryRun {
-        printJSONAndExit(["ok": true, "dry_run": true, "would_send": trimmed, "inspect": snap.toDict()], code: 0)
-    }
+    case "send":
+        let trimmed = opts.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snap = inspectChatWindow(win)
+        if snap.hasPermissionPrompt || snap.sheetsCount > 0 {
+            return (["ok": false, "blocked_by": "permission_prompt_present", "inspect": snap.toDict()], 3)
+        }
+        if snap.isGenerating {
+            return (["ok": false, "blocked_by": "is_generating", "inspect": snap.toDict()], 3)
+        }
+        guard snap.inputFound, snap.inputValSettable, let inputBox = snap.inputBox else {
+            return (["ok": false, "blocked_by": "input_box_not_found", "inspect": snap.toDict()], 3)
+        }
+        if trimmed.isEmpty {
+            return (["ok": false, "blocked_by": "empty_message"], 3)
+        }
+        if snap.inputValueLen > 0 && !opts.clearInput {
+            return (["ok": false, "blocked_by": "input_box_not_empty", "current_len": snap.inputValueLen], 3)
+        }
+        if opts.dryRun {
+            return (["ok": true, "dry_run": true, "would_send": trimmed, "inspect": snap.toDict()], 0)
+        }
 
-    _ = AXUIElementSetAttributeValue(inputBox, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-    if snap.inputValueLen > 0 {
-        _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
-        usleep(120_000)
-    }
-    let setErr = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, trimmed as CFTypeRef)
-    if setErr != .success {
-        printJSONAndExit(["ok": false, "error": "set_input_value_failed", "ax_error": Int(setErr.rawValue)], code: 4)
-    }
-    usleep(400_000)
+        _ = AXUIElementSetAttributeValue(inputBox, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if snap.inputValueLen > 0 {
+            _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+            usleep(120_000)
+        }
+        let setErr = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, trimmed as CFTypeRef)
+        if setErr != .success {
+            return (["ok": false, "error": "set_input_value_failed", "ax_error": Int(setErr.rawValue)], 4)
+        }
+        usleep(400_000)
 
-    let postSnap = inspectChatWindow(win)
-    guard let container = postSnap.composerContainer else {
-        _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
-        printJSONAndExit(["ok": false, "error": "composer_container_missing_after_set"], code: 4)
-    }
-    let (sendBtnOpt, btnInfos) = findSendButtonNow(in: container)
-    guard let sendBtn = sendBtnOpt, (boolAttr(sendBtn, kAXEnabledAttribute) ?? false) else {
-        _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
-        printJSONAndExit(["ok": false, "error": "send_button_not_found_or_disabled", "composer_buttons": btnInfos], code: 4)
-    }
+        let postSnap = inspectChatWindow(win)
+        guard let container = postSnap.composerContainer else {
+            _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+            return (["ok": false, "error": "composer_container_missing_after_set"], 4)
+        }
+        let (sendBtnOpt, btnInfos) = findSendButtonNow(in: container)
+        guard let sendBtn = sendBtnOpt, (boolAttr(sendBtn, kAXEnabledAttribute) ?? false) else {
+            _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+            return (["ok": false, "error": "send_button_not_found_or_disabled", "composer_buttons": btnInfos], 4)
+        }
 
-    let pressErr = AXUIElementPerformAction(sendBtn, kAXPressAction as CFString)
-    if pressErr != .success {
-        printJSONAndExit(["ok": false, "error": "send_button_press_failed", "ax_error": Int(pressErr.rawValue)], code: 4)
-    }
-    usleep(800_000)
-    let verify = inspectChatWindow(win)
-    printJSONAndExit([
-        "ok": true,
-        "verified_sent": verify.isGenerating || verify.inputValueLen == 0,
-        "is_generating": verify.isGenerating,
-        "input_value_len_after": verify.inputValueLen,
-        "window_title": verify.windowTitle
-    ], code: 0)
+        let pressErr = AXUIElementPerformAction(sendBtn, kAXPressAction as CFString)
+        if pressErr != .success {
+            return (["ok": false, "error": "send_button_press_failed", "ax_error": Int(pressErr.rawValue)], 4)
+        }
+        usleep(800_000)
+        let verify = inspectChatWindow(win)
+        return ([
+            "ok": true,
+            "verified_sent": verify.isGenerating || verify.inputValueLen == 0,
+            "is_generating": verify.isGenerating,
+            "input_value_len_after": verify.inputValueLen,
+            "window_title": verify.windowTitle
+        ], 0)
 
-default:
-    printJSONAndExit(["ok": false, "error": "unknown_command", "command": opts.command], code: 1)
+    default:
+        return (["ok": false, "error": "unknown_command", "command": opts.command], 1)
+    }
 }
+
+// MARK: - User-Only Unix Socket Helper (for LaunchAgent / SSH / Feishu)
+
+func makeSockAddr(_ path: String) -> (sockaddr_un, socklen_t)? {
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = path.utf8CString
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard bytes.count <= maxLen else { return nil }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
+            for idx in 0..<bytes.count { dst[idx] = bytes[idx] }
+        }
+    }
+    let len = socklen_t(MemoryLayout<sa_family_t>.size + MemoryLayout<UInt8>.size + bytes.count)
+    return (addr, len)
+}
+
+func readAllLine(fd: Int32, maxBytes: Int = 4 * 1024 * 1024) -> Data {
+    var buf = Data()
+    var chunk = [UInt8](repeating: 0, count: 8192)
+    while buf.count < maxBytes {
+        let n = Darwin.read(fd, &chunk, chunk.count)
+        if n <= 0 { break }
+        buf.append(contentsOf: chunk[0..<n])
+        if buf.contains(UInt8(ascii: "\n")) { break }
+    }
+    return buf
+}
+
+func writeAll(fd: Int32, data: Data) {
+    data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var sent = 0
+        while sent < data.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+            if n <= 0 { break }
+            sent += n
+        }
+    }
+}
+
+func callSocketServer(path: String, args: [String], stdinText: String) -> ([String: Any], Int32)? {
+    guard let (addrVal, addrLen) = makeSockAddr(path) else { return nil }
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    if fd < 0 { return nil }
+    defer { Darwin.close(fd) }
+
+    var tv = timeval(tv_sec: 25, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+    var addr = addrVal
+    let connRes = withUnsafePointer(to: &addr) { ptr -> Int32 in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sptr in
+            Darwin.connect(fd, sptr, addrLen)
+        }
+    }
+    if connRes != 0 { return nil }
+
+    let reqDict: [String: Any] = ["args": args, "stdin": stdinText]
+    let payload = jsonString(reqDict) + "\n"
+    writeAll(fd: fd, data: Data(payload.utf8))
+    Darwin.shutdown(fd, SHUT_WR)
+
+    let respData = readAllLine(fd: fd)
+    guard !respData.isEmpty,
+          let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+          let result = obj["result"] as? [String: Any] else {
+        return nil
+    }
+    let code = Int32((obj["exit_code"] as? Int) ?? 1)
+    return (result, code)
+}
+
+var gServeSockPath = ""
+func runSocketServer(path: String) -> Never {
+    // Initialize AppKit in background mode (no Dock icon) so NSWorkspace stays live
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.prohibited)
+
+    let dir = (path as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    Darwin.unlink(path)
+    gServeSockPath = path
+
+    guard let (addrVal, addrLen) = makeSockAddr(path) else {
+        fputs("gdev-ax: socket path too long\n", stderr)
+        exit(1)
+    }
+    let srv = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    if srv < 0 {
+        fputs("gdev-ax: socket() failed\n", stderr)
+        exit(1)
+    }
+    var addr = addrVal
+    let bindRes = withUnsafePointer(to: &addr) { ptr -> Int32 in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sptr in
+            Darwin.bind(srv, sptr, addrLen)
+        }
+    }
+    if bindRes != 0 {
+        fputs("gdev-ax: bind(\(path)) failed errno=\(errno)\n", stderr)
+        Darwin.close(srv)
+        exit(1)
+    }
+    Darwin.chmod(path, 0o600)
+    if Darwin.listen(srv, 16) != 0 {
+        fputs("gdev-ax: listen() failed\n", stderr)
+        Darwin.close(srv)
+        exit(1)
+    }
+
+    signal(SIGPIPE, SIG_IGN)
+    let cleanup: @convention(c) (Int32) -> Void = { _ in
+        if !gServeSockPath.isEmpty { Darwin.unlink(gServeSockPath) }
+        Darwin.exit(0)
+    }
+    signal(SIGTERM, cleanup)
+    signal(SIGINT, cleanup)
+
+    while true {
+        // Pump runloop briefly so NSWorkspace & AX state remain fresh
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+
+        var pfd = pollfd(fd: srv, events: Int16(POLLIN), revents: 0)
+        let pr = Darwin.poll(&pfd, 1, 500)
+        if pr <= 0 { continue }
+
+        let client = Darwin.accept(srv, nil, nil)
+        if client < 0 { continue }
+
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let reqData = readAllLine(fd: client)
+        var respDict: [String: Any] = ["ok": false, "error": "invalid_request"]
+        var exitCode: Int32 = 1
+
+        if let obj = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any],
+           let rawArgs = obj["args"] as? [String] {
+            let stdinText = (obj["stdin"] as? String) ?? ""
+            let filtered = rawArgs.filter { $0 != "--via-socket" && $0 != "--serve" }
+            let parsed = parseArgsList(filtered, stdinOverride: stdinText)
+            if let errDict = parsed.error {
+                respDict = errDict
+                exitCode = parsed.code
+            } else if let reqOpts = parsed.opts {
+                let (d, c) = executeCommand(reqOpts)
+                respDict = d
+                exitCode = c
+            }
+        }
+
+        let out = jsonString(["exit_code": Int(exitCode), "result": respDict]) + "\n"
+        writeAll(fd: client, data: Data(out.utf8))
+        Darwin.close(client)
+    }
+}
+
+// MARK: - Main Entry
+
+let cliArgs = Array(CommandLine.arguments.dropFirst())
+if cliArgs.first == "--serve" {
+    var sock = defaultSocketPath()
+    if let idx = cliArgs.firstIndex(of: "--socket"), idx + 1 < cliArgs.count {
+        sock = cliArgs[idx + 1]
+    }
+    runSocketServer(path: sock)
+}
+
+let parsedCLI = parseArgsList(cliArgs)
+if let errDict = parsedCLI.error {
+    printJSONAndExit(errDict, code: parsedCLI.code)
+}
+guard let opts = parsedCLI.opts else {
+    printJSONAndExit(["ok": false, "error": "parse_failed"], code: 1)
+}
+
+// If local process lacks Accessibility trust (e.g., invoked over SSH / Feishu) or --via-socket requested,
+// forward to the user's GUI-session GdevAX.app helper over the 0600 Unix socket.
+if opts.viaSocket || !AXIsProcessTrusted() {
+    if FileManager.default.fileExists(atPath: opts.socketPath) {
+        let forwardArgs = cliArgs.filter { $0 != "--via-socket" }
+        if let (resDict, code) = callSocketServer(path: opts.socketPath, args: forwardArgs, stdinText: opts.messageStdin ? opts.message : "") {
+            printJSONAndExit(resDict, code: code)
+        }
+    }
+}
+
+let (resDict, exitCode) = executeCommand(opts)
+printJSONAndExit(resDict, code: exitCode)
