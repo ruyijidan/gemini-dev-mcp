@@ -1,6 +1,6 @@
 {
   "name": "airlock-mcp",
-  "version": "1.8.0-plus.1",
+  "version": "1.8.0-plus.2",
   "type": "module",
   "engines": {
     "node": ">=20"

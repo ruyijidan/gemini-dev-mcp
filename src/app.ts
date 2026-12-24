@@ -36,6 +36,7 @@ export interface BridgeConfig {
   sessionTtlMs?: number;
   /** 会话回收扫描间隔（毫秒，默认 60s；测试可缩短） */
   sweepIntervalMs?: number;
+  serverName?: string;
   enableShellExec?: boolean;
   enableReadImage?: boolean;
   enableEgoBrowser?: boolean;
@@ -355,7 +356,7 @@ export function createBridge(cfg: BridgeConfig) {
         transport.onclose = () => {
           if (transport.sessionId) sessions.delete(transport.sessionId);
         };
-        const server = createMcpServer({ root, roots, jobs, pushPrefixes, backupDir, icons: serverIcons, enableShellExec: Boolean(cfg.enableShellExec), enableReadImage: Boolean(cfg.enableReadImage ?? cfg.enableShellExec), enableEgoBrowser: Boolean(cfg.enableEgoBrowser), allowedAbsImageDirs: cfg.allowedAbsImageDirs, shellExtraPath: cfg.shellExtraPath, shellBlockedPaths: cfg.shellBlockedPaths, egoBin: cfg.egoBin, egoFileBin: cfg.egoFileBin, egoStageDirs: cfg.egoStageDirs });
+        const server = createMcpServer({ root, roots, jobs, pushPrefixes, backupDir, icons: serverIcons, serverName: cfg.serverName, enableShellExec: Boolean(cfg.enableShellExec), enableReadImage: Boolean(cfg.enableReadImage ?? cfg.enableShellExec), enableEgoBrowser: Boolean(cfg.enableEgoBrowser), allowedAbsImageDirs: cfg.allowedAbsImageDirs, shellExtraPath: cfg.shellExtraPath, shellBlockedPaths: cfg.shellBlockedPaths, egoBin: cfg.egoBin, egoFileBin: cfg.egoFileBin, egoStageDirs: cfg.egoStageDirs });
         await server.connect(transport);
         return transport.handleRequest(req, res, body);
       }

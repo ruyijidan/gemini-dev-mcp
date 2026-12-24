@@ -17,6 +17,7 @@ export interface McpDeps {
   pushPrefixes?: string[];
   backupDir?: string;
   icons?: Array<{ src: string; mimeType?: string; sizes?: string[]; theme?: "light" | "dark" }>;
+  serverName?: string;
   enableShellExec?: boolean;
   enableReadImage?: boolean;
   enableEgoBrowser?: boolean;
@@ -47,9 +48,10 @@ const PKG_VERSION: string = (JSON.parse(
 let activeSearches = 0;
 
 export function createMcpServer(deps: McpDeps): McpServer {
+  const displayTitle = deps.serverName?.trim() || "Airlock";
   const server = new McpServer({
-    name: "airlock",
-    title: "Airlock",
+    name: displayTitle.toLowerCase(),
+    title: displayTitle,
     version: PKG_VERSION,
     ...(deps.icons?.length ? { icons: deps.icons } : {}),
   });

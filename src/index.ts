@@ -84,6 +84,7 @@ const bridge = createBridge({
   adminTotpSecret: process.env.ADMIN_TOTP_SECRET?.trim() || undefined,
   requireDeployerAuth: parseBoolFlag("REQUIRE_DEPLOYER_AUTH", process.env.REQUIRE_DEPLOYER_AUTH),
   sessionTtlMs: parseSessionTtlMs(process.env.MCP_SESSION_TTL_MS),
+  serverName: process.env.MCP_SERVER_NAME?.trim() || undefined,
   enableShellExec: parseBoolFlag("ENABLE_SHELL_EXEC", process.env.ENABLE_SHELL_EXEC),
   enableReadImage: parseBoolFlag("ENABLE_READ_IMAGE", process.env.ENABLE_READ_IMAGE),
   enableEgoBrowser: parseBoolFlag("ENABLE_EGO_BROWSER", process.env.ENABLE_EGO_BROWSER),
