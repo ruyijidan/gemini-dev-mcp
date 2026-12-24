@@ -1,138 +1,106 @@
 # gemini-dev-mcp
 
-将 `gemini.google.com`（以及支持远程 MCP 的 ChatGPT / claude.ai）变成可操作远程开发机的完整 Coding Agent 桥接服务。
+将 `gemini.google.com`（以及支持远程 MCP 的 ChatGPT、claude.ai 与本地 CLI 客户端）安全连接到远程 Linux/macOS 开发机的自托管 MCP 服务（StreamableHTTP + OAuth 2.1 + 工作站扩展工具 + 运行时安全门禁）。
 
-> 基于开源项目 [iazrael/airlock-mcp](https://github.com/iazrael/airlock-mcp) 二次增强，保留完整的 OAuth 2.1 + 隐蔽路径前缀 + 部署者验证 + 流式脱敏 + JSONL 审计底座，并新增可选工作站扩展能力与 Tailscale Funnel 零域名 HTTPS 接入支持。
+> 本项目基于开源项目 [iazrael/airlock-mcp](https://github.com/iazrael/airlock-mcp) 二次开发与增强，保留其 OAuth 2.1、隐蔽路径前缀、部署者验证、流式脱敏与审计日志底座，新增可选 `shell_exec`、`read_image`、`ego_browser`、自定义显示名（`MCP_SERVER_NAME`）以及 Tailscale Funnel 零域名 HTTPS 部署方案，内置 77 条 Vitest 自动化测试。
 
-## 相比上游新增扩展（默认关闭，通过 `.env` 按需开启）
+## 核心能力（19 个工具）
 
-| 能力 | 环境变量开关 | 说明 |
-| :--- | :--- | :--- |
-| **`shell_exec`** | `ENABLE_SHELL_EXEC=1` | 在开发机上通过 `/bin/bash -lc` 执行命令（支持管道、编译工具链、容器、已配免密 SSH 等），复用 `JobManager` 异步日志/终止/输出脱敏，内置灾难命令与受保护路径（`SHELL_BLOCKED_PATHS`）拦截 |
-| **`read_image`** | `ENABLE_READ_IMAGE=1` | 校验扩展名与文件魔数（PNG/JPEG/WebP/GIF，上限 10MiB），以 MCP 原生 `ImageContent` 返回图片供多模态模型直接看图；支持工作区相对路径或 `ALLOWED_ABS_IMAGE_DIRS` 白名单目录 |
-| **`ego_browser`** | `ENABLE_EGO_BROWSER=1` | 通过本机或远程桥接的 `ego-browser` / `ego-browser-file` 复用已登录浏览器会话读写文档/网页与中转截图（路径与文件名严格白名单校验） |
-| **自定义显示名** | `MCP_SERVER_NAME=<Name>` | 自定义 MCP `serverInfo.title`（如在 Gemini 中以 `@Server36` 等自定义名称调用，默认 `Airlock`） |
+### 1. 默认安全工具（16 个）
 
-- 完整部署、接入与运维手册见 **[docs/SERVER_USAGE.md](docs/SERVER_USAGE.md)**。
-
-## 零域名公网 HTTPS 推荐：Tailscale Funnel
-
-除原版 Cloudflare Named Tunnel 外，也可以直接使用免费的 **Tailscale Funnel** 获得固定 `https://<host>.<tailnet>.ts.net` HTTPS 地址：
-
-```bash
-tailscale up --accept-dns=false --accept-routes=false --hostname=devbox
-tailscale funnel --bg 8789
-```
-
-将 `PUBLIC_BASE_URL=https://<host>.<tailnet>.ts.net` 写入 `.env` 后启动服务即可接入 Gemini 自定义 MCP 应用。
-
----
-
-<h1 align="center">
-  <img src="assets/icon-512.png" width="40" alt="AirlockMCP logo" align="absmiddle" /> AirlockMCP
-</h1>
-
-自托管的 TypeScript 远程 MCP 气闸桥（StreamableHTTP + OAuth 2.1 + 运行时安全门禁，服务端 `serverInfo` 声明为 `Airlock`），用于将本机工作区安全接入 `gemini.google.com` 等支持远程 MCP 的网页端/云端客户端，通过 Cloudflare Named Tunnel 零端口映射暴露。
-
-> 本实现基于 [gemini-web-mcp-blueprint](https://github.com/iazrael/gemini-web-mcp-blueprint) 蓝图构建，全部代码透明可审计，自带 71 条 Vitest 安全与端到端验收用例。
-
-## 使用效果
-
-Airlock 在本机运行。把接入链接添加到 Gemini 的 `@Airlock` 自定义连接器后，Agent 就能调用获准的工具操作本机工作区。同一个链接也适用于支持远程 MCP 的 ChatGPT 和 claude.ai。
-
-<p align="center">
-  <img src="assets/gemini_connector_permissions.png" width="400" alt="Gemini 网页端 Airlock 连接器权限面板：只读与写入/删除工具逐项授权" />
-  <img src="assets/gemini_tools_overview.png" width="400" alt="Gemini 对话中展示 Airlock 工具及用途" />
-</p>
-
-
-## 核心能力
-
-- **隐蔽前缀 + OAuth 2.1 分级授权、部署者验证与逐条撤销**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径一律返回空 body `404`；实现 RFC 9728 / 8414 / 7591、PKCE S256、`client_secret_post` / `client_secret_basic` / `none` 及 120 秒持久化 `refresh_token` 重放宽限窗。默认仅本次使用（30 分钟），开启后台续期（闲置 30 天 / 最长 90 天上限）须经部署者验证（可选 6 位 TOTP `ADMIN_TOTP_SECRET` 或本机 CLI `npm run airlock -- approve-code` 一次性批准码；支持 `REQUIRE_DEPLOYER_AUTH=1` 严格准入），并可通过本机 CLI（`grants list / revoke`、`clients list`、`audit`）免重启查看或单独断开连接。
-- **多工作区路由**：通过 `WORKSPACE_ROOT`（保留别名 `default`）和 `WORKSPACE_ROOTS` 隔离暴露多个本地项目；每个路径工具必选 `project`，未知项目直接报错。
-- **15 个核心工具**（具体参数 Schema 与默认上限以 [src/mcpServer.ts](src/mcpServer.ts) 为准）：
-
-| 分组 | 工具 | 权限标注 | 用途 |
+| 分组 | 工具 | 权限标注 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 项目发现 | `list_projects` | 只读 (`RO`) | 列出项目，可选列出项目内工作树 |
-| 文件浏览与搜索 | `list_dir`、`read_files`、`search_text` | 只读 (`RO`) | 支持 cwd、单/批量读文件、按 .gitignore 和 glob 搜索 |
-| 文件编辑 | `edit_files`、`create_file` | 可逆写 | 精确匹配、行范围、`dry_run` 和修改行号。全量预检后备份并写入 |
-| 文件删除 | `delete_file` | 破坏性 | 先备份再删除单个普通文件，可按 SHA-256 核对内容 |
-| 受控 Git | `git_read` / `git_write` / `git_push` | 只读 (`RO`) / 破坏性 / 破坏性 | 工作树查询、受控拉取/暂存/安全删分支（`-d`）/白名单变基、远端分支 SHA 核对，以及白名单分支推送。慢推送可用任务 ID 续查 |
-| 净室任务 | `job_start`、`job_status`、`job_log`、`job_list`、`job_stop` | 破坏性 / 只读 (`RO`) | 直接启动进程，支持短等待、白名单环境变量、日志分页和正则检索 |
+| 项目发现 | `list_projects` | 只读 (`RO`) | 列出挂载的命名工作区及可选 Git worktree |
+| 文件浏览与搜索 | `list_dir`、`read_files`、`search_text` | 只读 (`RO`) | 按 cwd 浏览、单/批量读行范围、遵循 `.gitignore` 的安全检索 |
+| 文件编辑与删除 | `edit_files`、`create_file`、`delete_file` | 可逆写 / 破坏性 | 精确替换、`dry_run` 预览、先备份再写入/删除、支持 SHA-256 校验 |
+| 受控 Git | `git_read`、`git_write`、`git_push` | 只读 / 破坏性 | 状态/日志查询、受控 add/commit/worktree/安全删分支、白名单前缀推送 |
+| 检查与净室任务 | `project_check`、`job_start`、`job_status`、`job_log`、`job_list`、`job_stop` | 只读 / 破坏性 | 无 shell 受控执行、异步任务追踪、日志正则搜索与进程组清理 |
 
-- **运行时安全门禁**：双重路径防逃逸（词法 + `fs.realpathSync.native`）、禁读 `.env`/`.ssh`/`*.pem`/`*.key`、源码原样返回，配置与任务日志流式打码（`[已打码]`）与回写拒盘、无 shell 净室执行、受控 `git push` 与 `gh pr` 白名单、启动与每 30 分钟自动清理过期临时目录与备份；每次 MCP 请求落一行 JSONL 审计日志到 `data/audit.log`（客户端名、method、工具、项目），谁动了什么随时可对账。
+### 2. 可选工作站扩展（3 个，默认关闭，通过 `.env` 按需开启）
+
+| 工具 | 环境变量开关 | 权限标注 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **`shell_exec`** | `ENABLE_SHELL_EXEC=1` | 破坏性 | 通过 `/bin/bash -lc` 在开发机执行命令（支持管道、编译链、容器、已配免密 SSH 等），复用 `JobManager` 异步日志与终止能力，输出经 `StreamRedactor` 自动脱敏，内置灾难命令与受保护路径（`SHELL_BLOCKED_PATHS`）拦截 |
+| **`read_image`** | `ENABLE_READ_IMAGE=1` | 只读 (`RO`) | 校验扩展名与文件魔数（PNG/JPEG/WebP/GIF，≤ 10 MiB），以 MCP 原生 `ImageContent` 返回图片供多模态模型直接看图；支持工作区相对路径或 `ALLOWED_ABS_IMAGE_DIRS` 目录 |
+| **`ego_browser`** | `ENABLE_EGO_BROWSER=1` | 破坏性 | 封装本机或远程桥接的 `ego-browser` / `ego-browser-file`（`shell: false`、路径与文件名白名单校验），复用已登录浏览器会话读写云文档/网页并中转截图 |
+
+## 安全门禁机制
+
+- **隐蔽前缀 + OAuth 2.1**：所有端点挂在 `32+` 位随机前缀 `/<MCP_PATH_SECRET>/` 下，裸路径统一返回空 body `404`；实现 PKCE S256、动态客户端注册与 120 秒 `refresh_token` 重放宽限窗。
+- **严格部署者准入（强烈建议）**：开启 `REQUIRE_DEPLOYER_AUTH=1`（尤其在开启 `ENABLE_SHELL_EXEC=1` 时），任何 OAuth 授权都必须输入服务器本机 CLI 签发的一次性批准码（`npm run airlock -- approve-code`）或 TOTP 验证码；支持随时免重启撤销任意授权（`grants revoke`）。
+- **路径与日志防护**：双重路径防逃逸（词法 + `realpathSync.native`）、禁读 `.env`/`.ssh`/`*.pem`/`*.key`、任务日志与配置流式打码（`[已打码]`）、全量 JSONL 审计日志（`data/audit.log`）。
 
 ## 快速开始
 
-### 1. 环境要求
-
-- Node.js `>= 20`
-- （公网接入时）[`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) Named Tunnel
-
-### 2. 安装与配置
+### 1. 安装与构建（需要 Node.js >= 20）
 
 ```bash
+git clone https://github.com/ruyijidan/gemini-dev-mcp.git
+cd gemini-dev-mcp
 npm install
-cp .env.example .env
-```
-
-编辑 `.env`（各配置项说明见 [.env.example](.env.example)）：
-
-```bash
-# 生成 32 位随机路径前缀
-openssl rand -hex 16
-```
-
-必填项：
-- `WORKSPACE_ROOT`：默认工作区绝对路径（对应 `project: "default"`）
-- `PUBLIC_BASE_URL`：公网 HTTPS 基址（如 `https://bridge.example.com`）
-- `MCP_PATH_SECRET`：32+ 位 `[A-Za-z0-9_-]` 随机前缀
-
-可选项：`WORKSPACE_ROOTS`（额外命名工作区）、`GIT_PUSH_PREFIXES`（允许推送的分支前缀）、`GH_TOKEN`（单仓/指定仓 fine-grained PAT）、`ADMIN_TOTP_SECRET`（同意页 6 位 TOTP 密钥，可用 `npm run airlock -- totp-init` 生成）、`REQUIRE_DEPLOYER_AUTH`（设为 `1` 时连 30 分钟临时授权也强制部署者验证）、`MCP_SESSION_TTL_MS`（MCP 会话空闲超时毫秒数，默认 4 小时）、`PORT`（默认 `8787`）、`HOST`（默认 `127.0.0.1`）。
-
-### 3. 构建、测试与启动
-
-常驻服务由当前用户的 PM2 管理。先用 `pm2 -v` 确认已安装 PM2，再从项目根目录执行。首次接管已有服务时，先核实监听进程和工作目录，测试、构建通过后再用 SIGTERM 停止旧进程，等端口释放。
-
-```bash
 npm test && npm run build
-npm run pm2:start
-npm run pm2:status
 ```
 
-[ecosystem.config.cjs](ecosystem.config.cjs) 固定工作目录，单实例运行构建产物。服务从项目根目录读取 `.env`，保留原有 OAuth 数据和隧道。确认监听地址和客户端连接正常后执行 `pm2 save`，它会保存当前用户的整个 PM2 进程列表。登录后自动恢复还需要已加载的 PM2 启动服务。
+### 2. 配置公网 HTTPS 入口（二选一）
 
-日常更新用 `npm test && npm run build && npm run pm2:restart`，重启时连接会短暂中断。用 `npm run pm2:logs` 查看日志，`npm run pm2:stop` 停止服务。前台调试可用 `npm start`，避免与常驻实例共用端口和数据目录。
+- **方案 A：Tailscale Funnel（推荐，免费且免买域名）**
+  ```bash
+  tailscale up --accept-dns=false --accept-routes=false --hostname=devbox
+  tailscale funnel --bg 8789
+  ```
+  自动获得固定域名 `https://devbox.<your-tailnet>.ts.net` 与 Let's Encrypt 证书。
+- **方案 B：Cloudflare Named Tunnel**
+  参考 [cloudflared/config.example.yml](cloudflared/config.example.yml) 将自有域名反代至 `http://127.0.0.1:8789`。
 
-重启后在客户端重新连接，核对 `initialize` 返回的版本和 `tools/list` 工具清单。
-
-> **版本维护约定**：服务端 `serverInfo.version` 自动读取 [package.json](package.json) 的 `version`。每次新增或修改对外功能、工具 Schema 或协议行为时，需同步递增 `package.json` 版本号并重新构建重启，方便客户端（如 Gemini）识别更新。
-
-### 4. 配置 Cloudflare Named Tunnel
-
-参考 [cloudflared/config.example.yml](cloudflared/config.example.yml) 将域名反代到 `http://127.0.0.1:8787`。在远程 MCP 客户端中填写连接地址：
-
-```text
-https://<your-domain>/<MCP_PATH_SECRET>/mcp
-```
-
-桥启动后也可以直接 `npm run makelink` 一键生成并复制该链接（见第 5 步）。
-
-### 5. 一键生成接入链接（`npm run makelink`）
+### 3. 配置 `.env`
 
 ```bash
+cp .env.example .env && chmod 600 .env
+openssl rand -hex 20   # 生成 MCP_PATH_SECRET
+```
+
+核心配置项（完整说明见 [.env.example](.env.example)）：
+
+```env
+WORKSPACE_ROOT=/absolute/path/to/main-project
+WORKSPACE_ROOTS=proj2=/absolute/path/to/proj2,tmp=/tmp/work
+PUBLIC_BASE_URL=https://devbox.<your-tailnet>.ts.net
+HOST=127.0.0.1
+PORT=8789
+MCP_PATH_SECRET=<your-32+-char-secret>
+MCP_SERVER_NAME=DevBox          # 自定义在 Gemini 中显示的 @ 名称（默认 Airlock）
+REQUIRE_DEPLOYER_AUTH=1
+
+# 按需开启工作站扩展
+ENABLE_SHELL_EXEC=1
+ENABLE_READ_IMAGE=1
+ENABLE_EGO_BROWSER=0
+ALLOWED_ABS_IMAGE_DIRS=/tmp
+SHELL_BLOCKED_PATHS=/path/to/gemini-dev-mcp/.env
+```
+
+### 4. 启动服务并接入 `gemini.google.com`
+
+```bash
+# systemd 或 PM2 常驻运行
+npm run pm2:start && pm2 save
+# 生成各客户端接入链接（切勿将含路径密钥的链接发到公开渠道）
 npm run makelink
 ```
 
-读取 `.env` 现场拼出接入链接并把**外网 MCP URL** 复制到剪贴板，去 Gemini、ChatGPT 的连接器设置里直接粘贴即可；同时打印各客户端的一键接入片段——Gemini 网页端 / ChatGPT / claude.ai 粘贴指引、Claude Code / Codex CLI 命令、Cursor / VS Code 一键安装 deep link、`code --add-mcp` 以及 ZCode 的 `mcp.servers` JSON，跑一次，哪家的 MCP 配置都能直接抄。
+打开 `https://gemini.google.com/apps` → **自定义（创建自定义应用）** → 填入 `https://<domain>/<MCP_PATH_SECRET>/mcp` → 按引导完成 OAuth 授权（在服务器执行 `npm run airlock -- approve-code` 获取一次性验证码）→ 即可在对话中输入 `@DevBox`（从下拉列表点选）直接操作服务器。
 
-- **公网 URL**（`https://<your-domain>/<MCP_PATH_SECRET>/mcp`）：给 Gemini 网页端、claude.ai 等云端客户端；
-- **本机 URL**（`http://127.0.0.1:<PORT>/<MCP_PATH_SECRET>/mcp`）：同机客户端（Cursor、VS Code、Claude Desktop）直连，免公网隧道；
-- 首次连接时各客户端都会走一遍 OAuth 2.1 授权弹窗，授权一次即可。
+## 日常管理命令
 
-> ⚠ 链接内嵌 32+ 位路径密钥，等同密码：只发给自己登录的设备与客户端，不要贴到公开渠道（README / issue / 截图）。
+```bash
+npm run airlock -- grants list          # 查看已授权客户端与有效期
+npm run airlock -- grants revoke <id>   # 立即撤销授权并断开活跃会话
+npm run airlock -- clients list         # 查看已注册客户端
+npm run airlock -- approve-code         # 签发一次性部署者批准码
+npm run airlock -- audit                # 查看最近审计记录
+```
 
-## 文档
+## 更多文档
 
-更多架构设计、OAuth 流程、安全边界与已知残留风险见 [docs/README.md](docs/README.md)。
+- **[服务器部署、多账号接入与运维手册](docs/SERVER_USAGE.md)**
+- **[系统架构、OAuth 2.1 与安全机制详解](docs/README.md)**
