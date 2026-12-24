@@ -7,6 +7,8 @@ import { createFile, deleteFile, editFiles, listDir, readFiles, type FsContext }
 import { DEFAULT_PUSH_PREFIXES, gitRead, gitWrite, listWorktrees, validatePushPrefixes } from "./tools/gitTools.js";
 import { JobManager, MAX_WAIT_SECONDS } from "./jobs/jobManager.js";
 import { BridgeError, resolveSafe } from "./security/pathGuard.js";
+import { readImage } from "./tools/imageTools.js";
+import { runEgoBrowser } from "./tools/egoTools.js";
 
 export interface McpDeps {
   root: string; // WORKSPACE_ROOT；在 roots 里以保留别名 "default" 暴露
@@ -15,6 +17,15 @@ export interface McpDeps {
   pushPrefixes?: string[];
   backupDir?: string;
   icons?: Array<{ src: string; mimeType?: string; sizes?: string[]; theme?: "light" | "dark" }>;
+  enableShellExec?: boolean;
+  enableReadImage?: boolean;
+  enableEgoBrowser?: boolean;
+  allowedAbsImageDirs?: string[];
+  shellExtraPath?: string;
+  shellBlockedPaths?: string[];
+  egoBin?: string;
+  egoFileBin?: string;
+  egoStageDirs?: string[];
 }
 
 async function wrap(fn: () => unknown | Promise<unknown>) {
@@ -432,6 +443,89 @@ export function createMcpServer(deps: McpDeps): McpServer {
       job_id: z.string().describe("Job UUID returned by project_check, job_start, git_push, or job_list."),
     },
   }, (a) => wrap(() => deps.jobs.stop(a)));
+
+  if (deps.enableReadImage) {
+    const allowedAbsImageDirs = deps.allowedAbsImageDirs ?? (deps.enableShellExec ? ["/tmp"] : []);
+    server.registerTool("read_image", {
+      annotations: RO,
+      description:
+        "Read an image file (PNG/JPEG/WebP/GIF, max 10MiB) and return it as native MCP ImageContent so you can visually inspect renders, screenshots, and comparisons. " +
+        "Pass either (project + path) for a workspace file, or abs_path under configured allowed image directories.",
+      inputSchema: {
+        project: z.string().optional().describe('Workspace name from list_projects (required when using path).'),
+        path: z.string().min(1).max(1024).optional().describe("Workspace-relative image path."),
+        abs_path: z.string().min(1).max(1024).optional().describe("Absolute image path under allowed staging directories."),
+      },
+    }, async (a) => {
+      try {
+        const res = readImage({
+          root: a.project ? rootFor(a.project) : undefined,
+          relPath: a.path,
+          absPath: a.abs_path,
+          allowedAbsDirs: allowedAbsImageDirs,
+        });
+        return {
+          content: [
+            { type: "image" as const, data: res.data, mimeType: res.mimeType },
+            { type: "text" as const, text: JSON.stringify({ path: res.path, mimeType: res.mimeType, bytes: res.bytes }) },
+          ],
+        };
+      } catch (e) {
+        const err = e instanceof BridgeError
+          ? { code: e.code, message: e.message }
+          : { code: "INTERNAL", message: e instanceof Error ? e.message : String(e) };
+        return { isError: true, content: [{ type: "text" as const, text: JSON.stringify(err) }] };
+      }
+    });
+  }
+
+  if (deps.enableShellExec) {
+    server.registerTool("shell_exec", {
+      description:
+        "Run a bash command on the host workstation (supports pipes, dev toolchains, containers, and configured SSH targets). " +
+        `Defaults to wait_seconds=15 (max ${MAX_WAIT_SECONDS}); longer commands return job_id for job_status/job_log/job_stop. Output is redacted via StreamRedactor.`,
+      inputSchema: {
+        script: z.string().min(1).max(65536).describe("Bash script passed to /bin/bash -lc."),
+        project: z.string().optional().describe('Workspace name from list_projects (default "default"; ignored if abs_cwd is set).'),
+        cwd: z.string().optional().describe('Workspace-relative working directory (default ".").'),
+        abs_cwd: z.string().optional().describe("Optional absolute working directory on the host."),
+        timeout_seconds: z.number().int().min(1).max(5400).optional().describe("Maximum runtime in seconds, 1..5400 (default 600)."),
+        wait_seconds: z.number().int().min(0).max(MAX_WAIT_SECONDS).optional().describe(`Wait up to 0..${MAX_WAIT_SECONDS}s for completion (default 15).`),
+        tail_lines: z.number().int().min(1).max(500).optional().describe("Trailing log lines to return when waited (default 150)."),
+      },
+    }, (a) => wrap(() => deps.jobs.startShell({
+      script: a.script,
+      root: rootFor(a.project ?? "default"),
+      cwd: a.cwd,
+      abs_cwd: a.abs_cwd,
+      project: a.project ?? (a.abs_cwd ? "shell" : "default"),
+      timeout_seconds: a.timeout_seconds,
+      wait_seconds: a.wait_seconds,
+      tail_lines: a.tail_lines,
+      extraPath: deps.shellExtraPath,
+      blockedPaths: deps.shellBlockedPaths,
+    })));
+  }
+
+  if (deps.enableEgoBrowser) {
+    server.registerTool("ego_browser", {
+      description:
+        "Control ego-browser (reusing the user's logged-in browser sessions) via the configured local or remote wrapper binary. " +
+        'Call action="skill" first to read the exact ego-browser API guide, then action="nodejs" with script. ' +
+        'Use action="file_get" to pull staged screenshots locally then inspect with read_image.',
+      inputSchema: {
+        action: z.enum(["skill", "version", "nodejs", "file_list", "file_get", "file_put", "file_rm"]),
+        script: z.string().max(65536).optional().describe('JavaScript ES module script for action="nodejs".'),
+        remote_name: z.string().max(128).optional().describe("Filename inside the browser staging directory for file_* actions."),
+        local_path: z.string().max(1024).optional().describe("Local path inside allowed staging directories for file_get / file_put."),
+        timeout_seconds: z.number().int().min(1).max(180).optional().describe("Command timeout 1..180s (default 60)."),
+      },
+    }, (a) => wrap(() => runEgoBrowser(a, {
+      egoBin: deps.egoBin,
+      egoFileBin: deps.egoFileBin,
+      allowedLocalStageDirs: deps.egoStageDirs,
+    })));
+  }
 
   return server;
 }

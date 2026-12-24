@@ -52,6 +52,53 @@ export interface JobPruneResult {
   prunedHomeDirs: number;
 }
 
+
+// TODO(security): shell_exec is intentionally opt-in (ENABLE_SHELL_EXEC=1) for a deployer-owned
+// remote dev workstation behind a secret path prefix + OAuth 2.1 + REQUIRE_DEPLOYER_AUTH=1 (TOTP/approve-code)
+// + JSONL audit logging + StreamRedactor output masking. Denylist below blocks catastrophic host
+// commands and direct reads of the bridge .env or operator-configured sensitive paths.
+const CATASTROPHIC_SHELL_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  { re: /(?:^|[;&|\s])rm\s+[^\n]*(?:-[A-Za-z]*r[A-Za-z]*f|-[A-Za-z]*f[A-Za-z]*r|--recursive[^\n]*--force)[^\n]*\s+\/(?:\*|\s|$|[;&|])/i, reason: "refusing recursive rm on /" },
+  { re: /(?:^|[;&|\s])(?:mkfs(?:\.[a-z0-9]+)?|shutdown|reboot|poweroff|halt|init\s+0)(?:\s|$|[;&|])/i, reason: "refusing destructive host power/filesystem command" },
+  { re: /(?:^|[;&|\s])dd\s+[^\n]*\bof=\/dev\//i, reason: "refusing raw dd write to /dev" },
+  { re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, reason: "refusing fork bomb" },
+];
+
+export function validateShellScript(script: string, blockedPaths: string[] = []): void {
+  if (!script || !script.trim()) {
+    throw new BridgeError("INVALID_INPUT", "script must be a non-empty string");
+  }
+  if (script.includes("\0")) {
+    throw new BridgeError("INVALID_INPUT", "script must not contain NUL bytes");
+  }
+  if (script.length > 65536) {
+    throw new BridgeError("INVALID_INPUT", "script exceeds 64KiB limit");
+  }
+  for (const rule of CATASTROPHIC_SHELL_PATTERNS) {
+    if (rule.re.test(script)) {
+      throw new BridgeError("SHELL_BLOCKED", rule.reason);
+    }
+  }
+  for (const bp of blockedPaths) {
+    if (bp && script.includes(bp)) {
+      throw new BridgeError("SHELL_BLOCKED", `refusing direct access to protected path: ${bp}`);
+    }
+  }
+}
+
+export interface StartShellInput {
+  script: string;
+  root: string;
+  cwd?: string;
+  abs_cwd?: string;
+  project?: string;
+  timeout_seconds?: number;
+  wait_seconds?: number;
+  tail_lines?: number;
+  extraPath?: string;
+  blockedPaths?: string[];
+}
+
 interface StartJobInput {
   command: string;
   args?: string[];
@@ -363,6 +410,7 @@ export class JobManager {
     private pushPrefixes: string[] = DEFAULT_PUSH_PREFIXES,
     private tempRoot = "/tmp",
     private homeRoot = path.join(os.homedir(), ".airlock-mcp", "job-homes"),
+    private maxConcurrent = MAX_CONCURRENT,
   ) {
     validatePushPrefixes(pushPrefixes);
   }
@@ -370,6 +418,46 @@ export class JobManager {
   async start(input: StartJobInput) {
     const policy = validateCommand(input.command, input.args ?? [], this.pushPrefixes);
     return this.startProcess(input, policy);
+  }
+
+  async startShell(input: StartShellInput) {
+    validateShellScript(input.script, input.blockedPaths ?? []);
+    let execRoot = input.root;
+    let execCwd = input.cwd ?? ".";
+    if (input.abs_cwd) {
+      if (!path.isAbsolute(input.abs_cwd) || input.abs_cwd.includes("\0")) {
+        throw new BridgeError("INVALID_PATH", "abs_cwd must be an absolute directory path");
+      }
+      let realAbs: string;
+      try {
+        realAbs = fs.realpathSync.native(input.abs_cwd);
+      } catch {
+        throw new BridgeError("CWD_NOT_FOUND", `working directory not found: ${input.abs_cwd}`);
+      }
+      if (!fs.statSync(realAbs, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new BridgeError("NOT_A_DIR", `abs_cwd is not a directory: ${input.abs_cwd}`);
+      }
+      execRoot = realAbs;
+      execCwd = ".";
+    }
+    const basePath = process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    const mergedPath = input.extraPath && !basePath.includes(input.extraPath)
+      ? `${input.extraPath}:${basePath}`
+      : basePath;
+    return this.startProcess(
+      {
+        command: "/bin/bash",
+        args: ["-lc", input.script],
+        cwd: execCwd,
+        timeout_seconds: input.timeout_seconds ?? 600,
+        wait_seconds: input.wait_seconds ?? 15,
+        tail_lines: input.tail_lines ?? 150,
+        root: execRoot,
+        project: input.project ?? "shell",
+      },
+      { git: false, keepHome: true, gh: false },
+      { PATH: mergedPath },
+    );
   }
 
   async startGitPush(root: string, input: GitPushInput & { wait_seconds?: number }, project: string) {
@@ -412,7 +500,7 @@ export class JobManager {
       }
     }
     const running = [...this.jobs.values()].filter((j) => j.status === "running").length;
-    if (running >= MAX_CONCURRENT) throw new BridgeError("JOB_LIMIT", `max ${MAX_CONCURRENT} concurrent jobs; call job_list or job_stop`);
+    if (running >= this.maxConcurrent) throw new BridgeError("JOB_LIMIT", `max ${this.maxConcurrent} concurrent jobs; call job_list or job_stop`);
     const safeCwd = resolveSafe(input.root, input.cwd ?? ".");
     const cwdStat = fs.statSync(safeCwd.real, { throwIfNoEntry: false });
     if (!cwdStat || !cwdStat.isDirectory()) {
@@ -606,7 +694,7 @@ export class JobManager {
         duration_ms: (j.endedAt ?? Date.now()) - j.startedAt,
       }));
     const running = jobs.filter((j) => j.status === "running").length;
-    return { running, max_concurrent: MAX_CONCURRENT, jobs };
+    return { running, max_concurrent: this.maxConcurrent, jobs };
   }
 
   async status(input: { job_id: string; wait_seconds?: number; tail_lines?: number; only_failures?: boolean }) {

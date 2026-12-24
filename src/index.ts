@@ -68,6 +68,13 @@ function parseSessionTtlMs(raw: string | undefined): number | undefined {
   return v;
 }
 
+
+function parsePathList(raw: string | undefined): string[] | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const list = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  return list.length ? list : undefined;
+}
+
 const bridge = createBridge({
   workspaceRoot: required("WORKSPACE_ROOT"),
   workspaceRoots: parseRoots(process.env.WORKSPACE_ROOTS),
@@ -77,6 +84,15 @@ const bridge = createBridge({
   adminTotpSecret: process.env.ADMIN_TOTP_SECRET?.trim() || undefined,
   requireDeployerAuth: parseBoolFlag("REQUIRE_DEPLOYER_AUTH", process.env.REQUIRE_DEPLOYER_AUTH),
   sessionTtlMs: parseSessionTtlMs(process.env.MCP_SESSION_TTL_MS),
+  enableShellExec: parseBoolFlag("ENABLE_SHELL_EXEC", process.env.ENABLE_SHELL_EXEC),
+  enableReadImage: parseBoolFlag("ENABLE_READ_IMAGE", process.env.ENABLE_READ_IMAGE),
+  enableEgoBrowser: parseBoolFlag("ENABLE_EGO_BROWSER", process.env.ENABLE_EGO_BROWSER),
+  allowedAbsImageDirs: parsePathList(process.env.ALLOWED_ABS_IMAGE_DIRS),
+  shellExtraPath: process.env.SHELL_EXTRA_PATH?.trim() || undefined,
+  shellBlockedPaths: parsePathList(process.env.SHELL_BLOCKED_PATHS),
+  egoBin: process.env.EGO_BROWSER_BIN?.trim() || undefined,
+  egoFileBin: process.env.EGO_BROWSER_FILE_BIN?.trim() || undefined,
+  egoStageDirs: parsePathList(process.env.EGO_LOCAL_STAGE_DIRS),
   dataDir: path.resolve(process.env.DATA_DIR ?? "./data"),
   host: process.env.HOST ?? "127.0.0.1",
   port: Number(process.env.PORT ?? 8787),

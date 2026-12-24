@@ -36,6 +36,15 @@ export interface BridgeConfig {
   sessionTtlMs?: number;
   /** 会话回收扫描间隔（毫秒，默认 60s；测试可缩短） */
   sweepIntervalMs?: number;
+  enableShellExec?: boolean;
+  enableReadImage?: boolean;
+  enableEgoBrowser?: boolean;
+  allowedAbsImageDirs?: string[];
+  shellExtraPath?: string;
+  shellBlockedPaths?: string[];
+  egoBin?: string;
+  egoFileBin?: string;
+  egoStageDirs?: string[];
   host?: string;
   port: number;
 }
@@ -199,7 +208,7 @@ export function createBridge(cfg: BridgeConfig) {
     writeAudit(clientId, method.slice(0, 200), { grantId, sessionId, tool, project });
   };
   const pushPrefixes = cfg.gitPushPrefixes ?? DEFAULT_PUSH_PREFIXES;
-  const jobs = new JobManager(pushPrefixes, cfg.jobTempRoot, cfg.jobHomeRoot);
+  const jobs = new JobManager(pushPrefixes, cfg.jobTempRoot, cfg.jobHomeRoot, cfg.enableShellExec ? 6 : 3);
   const backupDir = cfg.backupDir ?? path.join(os.homedir(), ".airlock-mcp", "backups");
   const adminSocketPath = cfg.adminSocketPath ?? path.join(cfg.dataDir, "admin.sock");
   const serverIcons = [
@@ -346,7 +355,7 @@ export function createBridge(cfg: BridgeConfig) {
         transport.onclose = () => {
           if (transport.sessionId) sessions.delete(transport.sessionId);
         };
-        const server = createMcpServer({ root, roots, jobs, pushPrefixes, backupDir, icons: serverIcons });
+        const server = createMcpServer({ root, roots, jobs, pushPrefixes, backupDir, icons: serverIcons, enableShellExec: Boolean(cfg.enableShellExec), enableReadImage: Boolean(cfg.enableReadImage ?? cfg.enableShellExec), enableEgoBrowser: Boolean(cfg.enableEgoBrowser), allowedAbsImageDirs: cfg.allowedAbsImageDirs, shellExtraPath: cfg.shellExtraPath, shellBlockedPaths: cfg.shellBlockedPaths, egoBin: cfg.egoBin, egoFileBin: cfg.egoFileBin, egoStageDirs: cfg.egoStageDirs });
         await server.connect(transport);
         return transport.handleRequest(req, res, body);
       }
