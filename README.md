@@ -90,7 +90,7 @@ npm run makelink
 
 打开 `https://gemini.google.com/apps` → **自定义（创建自定义应用）** → 填入 `https://<domain>/<MCP_PATH_SECRET>/mcp` → 按引导完成 OAuth 授权（在服务器执行 `npm run airlock -- approve-code` 获取一次性验证码）→ 即可在对话中输入 `@DevBox`（从下拉列表点选）直接操作服务器。
 
-> **注意**：在 `gemini.google.com` 调用自定义 MCP 时，模式选择器需保持 **「自动 / Auto」**（手动切到实验模式可能导致拒绝调用外部工具）。
+> **提示**：在 `gemini.google.com` 中 `自动`、`Neon` 等模式均可正常调用自定义 MCP；若某一账号下特定档位临时触发限流或返回兜底拒答，可用 `/model auto` 或切换账号槽位（`/u0` / `/u1`）继续。
 
 ## 终端交互 CLI（`gdev`）
 
