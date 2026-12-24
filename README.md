@@ -13,6 +13,8 @@
 | **`ego_browser`** | `ENABLE_EGO_BROWSER=1` | 通过本机或远程桥接的 `ego-browser` / `ego-browser-file` 复用已登录浏览器会话读写文档/网页与中转截图（路径与文件名严格白名单校验） |
 | **自定义显示名** | `MCP_SERVER_NAME=<Name>` | 自定义 MCP `serverInfo.title`（如在 Gemini 中以 `@Server36` 等自定义名称调用，默认 `Airlock`） |
 
+- 完整部署、接入与运维手册见 **[docs/SERVER_USAGE.md](docs/SERVER_USAGE.md)**。
+
 ## 零域名公网 HTTPS 推荐：Tailscale Funnel
 
 除原版 Cloudflare Named Tunnel 外，也可以直接使用免费的 **Tailscale Funnel** 获得固定 `https://<host>.<tailnet>.ts.net` HTTPS 地址：
