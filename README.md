@@ -1,3 +1,31 @@
+# gemini-dev-mcp
+
+将 `gemini.google.com`（以及支持远程 MCP 的 ChatGPT / claude.ai）变成可操作远程开发机的完整 Coding Agent 桥接服务。
+
+> 基于开源项目 [iazrael/airlock-mcp](https://github.com/iazrael/airlock-mcp) 二次增强，保留完整的 OAuth 2.1 + 隐蔽路径前缀 + 部署者验证 + 流式脱敏 + JSONL 审计底座，并新增可选工作站扩展能力与 Tailscale Funnel 零域名 HTTPS 接入支持。
+
+## 相比上游新增扩展（默认关闭，通过 `.env` 按需开启）
+
+| 能力 | 环境变量开关 | 说明 |
+| :--- | :--- | :--- |
+| **`shell_exec`** | `ENABLE_SHELL_EXEC=1` | 在开发机上通过 `/bin/bash -lc` 执行命令（支持管道、编译工具链、容器、已配免密 SSH 等），复用 `JobManager` 异步日志/终止/输出脱敏，内置灾难命令与受保护路径（`SHELL_BLOCKED_PATHS`）拦截 |
+| **`read_image`** | `ENABLE_READ_IMAGE=1` | 校验扩展名与文件魔数（PNG/JPEG/WebP/GIF，上限 10MiB），以 MCP 原生 `ImageContent` 返回图片供多模态模型直接看图；支持工作区相对路径或 `ALLOWED_ABS_IMAGE_DIRS` 白名单目录 |
+| **`ego_browser`** | `ENABLE_EGO_BROWSER=1` | 通过本机或远程桥接的 `ego-browser` / `ego-browser-file` 复用已登录浏览器会话读写文档/网页与中转截图（路径与文件名严格白名单校验） |
+| **自定义显示名** | `MCP_SERVER_NAME=<Name>` | 自定义 MCP `serverInfo.title`（如在 Gemini 中以 `@Server36` 等自定义名称调用，默认 `Airlock`） |
+
+## 零域名公网 HTTPS 推荐：Tailscale Funnel
+
+除原版 Cloudflare Named Tunnel 外，也可以直接使用免费的 **Tailscale Funnel** 获得固定 `https://<host>.<tailnet>.ts.net` HTTPS 地址：
+
+```bash
+tailscale up --accept-dns=false --accept-routes=false --hostname=devbox
+tailscale funnel --bg 8789
+```
+
+将 `PUBLIC_BASE_URL=https://<host>.<tailnet>.ts.net` 写入 `.env` 后启动服务即可接入 Gemini 自定义 MCP 应用。
+
+---
+
 <h1 align="center">
   <img src="assets/icon-512.png" width="40" alt="AirlockMCP logo" align="absmiddle" /> AirlockMCP
 </h1>
