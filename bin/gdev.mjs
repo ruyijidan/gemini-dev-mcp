@@ -476,10 +476,12 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
   let preClickMsg = initialPreClickMsg || "";
   let postClickTicks = initialApproved.length > 0 ? 1 : 0;
   let sawStopAfterClick = false;
+  let sawBusy = false;
   let stableTicks = 0;
   let finalUrl = await page.url();
   let timedOut = true;
   const CONFIRM_CARD_RE = /要允许 Gemini 使用|Allow Gemini to use|Let Gemini use/i;
+  const TRANSIENT_RE = /^(正在思考|正在连接|正在调用|Thinking|Connecting|Running)/i;
 
   async function clickButtonByText(targetText) {
     const safeText = targetText.replace(/"/g, '\\"');
@@ -509,6 +511,12 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
     const st = await page.evaluate(() => {
       const stopBtn = document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]');
       const copies = document.querySelectorAll('button[aria-label="复制"], button[aria-label="Copy"]').length;
+      const resps = [...document.querySelectorAll("model-response")];
+      const lastResp = resps.length > 0 ? resps[resps.length - 1] : null;
+      const lastRespHasCopy = !!(
+        lastResp &&
+        lastResp.querySelector('button[aria-label="复制"], button[aria-label="Copy"], button[data-test-id*="copy"]')
+      );
       const msgs = [...document.querySelectorAll("message-content")].map((e) => e.innerText.trim());
       const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : "";
       const btns = [...document.querySelectorAll("button")]
@@ -532,6 +540,8 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
         url: location.href,
         hasStop: !!stopBtn,
         copies,
+        respCount: resps.length,
+        lastRespHasCopy,
         msgCount: msgs.length,
         lastMsg,
         confirmBtns: btns,
@@ -540,6 +550,7 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
     });
 
     finalUrl = st.url;
+    if (st.hasStop) sawBusy = true;
     if (postClickTicks > 0) {
       postClickTicks += 1;
       if (st.hasStop) sawStopAfterClick = true;
@@ -575,16 +586,20 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
     }
 
     const isConfirmCard = CONFIRM_CARD_RE.test(st.lastMsg);
+    const isTransient = TRANSIENT_RE.test(st.lastMsg);
     const isStalePreClick =
       postClickTicks > 0 && !sawStopAfterClick && postClickTicks < 18 && st.lastMsg === preClickMsg;
-    const hasNewCopy = st.copies > initialState.copies;
+    const hasNewCopy = st.copies > initialState.copies || st.lastRespHasCopy;
     const hasNewMsg =
       st.lastMsg.length > 0 &&
       !isConfirmCard &&
-      (st.msgCount > initialState.msgs || st.lastMsg !== initialState.lastMsg);
+      !isTransient &&
+      (st.msgCount > initialState.msgs ||
+        st.respCount > (initialState.respCount || 0) ||
+        st.lastMsg !== initialState.lastMsg);
     const needStable = approvedTools.length > 0 ? 2 : 1;
 
-    if (!st.hasStop && !isStalePreClick && hasNewCopy && hasNewMsg) {
+    if (!st.hasStop && !isStalePreClick && hasNewMsg && (hasNewCopy || (sawBusy && stableTicks >= 1))) {
       if (st.lastMsg === lastText) {
         stableTicks += 1;
       } else {
@@ -595,7 +610,7 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
         timedOut = false;
         break;
       }
-    } else if (st.lastMsg && !isConfirmCard) {
+    } else if (st.lastMsg && !isConfirmCard && !isTransient) {
       lastText = st.lastMsg;
     }
   }
@@ -682,7 +697,13 @@ if (normCur !== normTarget) {
     if (!String(e && e.message || e).includes("timed out")) throw e;
   }
   await page.waitForFunction(() => !!document.querySelector('[role="textbox"]'), undefined, { timeout: 25000 });
-  await page.waitForTimeout(1200);
+  // When resuming an existing chat (/app/<id>), wait briefly for history messages to hydrate before snapshotting initialState
+  if (/\/app\/[a-z0-9]+/i.test(normTarget)) {
+    try {
+      await page.waitForFunction(() => document.querySelectorAll("message-content, model-response").length > 0, undefined, { timeout: 6000 });
+    } catch {}
+  }
+  await page.waitForTimeout(1000);
 }
 
 const activeMode = await ensureGeminiMode(page, CFG.mode, CFG.thinking);
@@ -691,6 +712,7 @@ const initialState = await page.evaluate(() => {
   const msgs = [...document.querySelectorAll("message-content")].map((e) => e.innerText.trim());
   return {
     copies: document.querySelectorAll('button[aria-label="复制"], button[aria-label="Copy"]').length,
+    respCount: document.querySelectorAll("model-response").length,
     msgs: msgs.length,
     lastMsg: msgs.length > 0 ? msgs[msgs.length - 1] : "",
   };
