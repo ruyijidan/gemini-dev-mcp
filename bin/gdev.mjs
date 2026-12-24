@@ -114,6 +114,15 @@ function saveState(st) {
   fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2) + "\n", { mode: 0o600 });
 }
 
+function parseGeminiChatUrl(raw) {
+  const s = String(raw || "").trim().replace(/^<|>$/g, "");
+  const m = /^https?:\/\/gemini\.google\.com\/(?:u\/(\d+)\/)?app\/([a-z0-9]+)/i.exec(s);
+  if (!m) return null;
+  const account = m[1] ?? "0";
+  const chatId = m[2];
+  return { account, chatId, url: `https://gemini.google.com/u/${account}/app/${chatId}` };
+}
+
 function printHelp() {
   console.log(`gdev - Terminal CLI for gemini.google.com + remote MCP (@Server)
 
@@ -126,6 +135,7 @@ Options:
   -p, --prompt <text>           One-shot prompt text
   -c, --continue                Explicitly continue last saved conversation (now the default)
   -n, --new                     Force a brand-new conversation (do not reuse last URL)
+  --open <url>                  Take over an existing gemini.google.com/u/<n>/app/<id> chat URL
   -u, --account <0|1|...>       Google account slot (/u/0/, /u/1/; default: GDEV_ACCOUNT or 1)
   --u0 / --u1                   Shortcut for -u 0 / -u 1
   -s, --server <name>           MCP connector @name to attach (default: GDEV_SERVER / MCP_SERVER_NAME / Airlock)
@@ -140,6 +150,7 @@ Options:
 
 Interactive REPL commands:
   /new                          Start a new conversation
+  /open <url>                   Take over an existing Gemini web chat URL
   /u0, /u1, /u <n>              Switch Google account slot (e.g. Pro <-> Ultra)
   /server <name|off>            Change or disable @<server> mention
   /model [model] [thinking]     Switch model & thinking (e.g. /model auto, /model carbon high, /model neon medium, /model high)
@@ -170,6 +181,7 @@ function parseArgs(argv) {
     yolo: defaults.yolo,
     alwaysAllow: false,
     timeoutSec: 240,
+    openUrl: "",
     closeOnly: false,
     help: false,
   };
@@ -197,6 +209,7 @@ function parseArgs(argv) {
       opts.thinking = t;
     }
     else if ((a === "-t" || a === "--timeout") && i + 1 < argv.length) opts.timeoutSec = Number(argv[++i]) || 240;
+    else if (a === "--open" && i + 1 < argv.length) opts.openUrl = argv[++i];
     else if ((a === "-p" || a === "--prompt") && i + 1 < argv.length) rest.push(argv[++i]);
     else if (a.startsWith("-")) {
       console.error(`Unknown option: ${a}`);
@@ -742,6 +755,21 @@ async function main() {
 
   const state = loadState();
 
+  if (opts.openUrl) {
+    const parsed = parseGeminiChatUrl(opts.openUrl);
+    if (!parsed) {
+      console.error("Invalid Gemini chat URL. Expected: https://gemini.google.com/u/<n>/app/<id>");
+      process.exit(2);
+    }
+    opts.account = parsed.account;
+    opts.forceNew = false;
+    setSavedUrl(state, parsed.account, parsed.url);
+    if (!opts.prompt) {
+      console.log(`Attached to Gemini chat (/u/${parsed.account}): ${parsed.url}`);
+      return;
+    }
+  }
+
   // One-shot mode: reuse last conversation for this account by default unless -n / --new is passed
   if (opts.prompt) {
     const ok = await executePrompt(opts, state, null);
@@ -765,7 +793,7 @@ async function main() {
   console.log(
     `gdev interactive mode (account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, model: ${modelDesc}, yolo: ${opts.yolo ? "on" : "off"}, chat: ${activeUrl ? "resumed" : "new"})`
   );
-  console.log(`Commands: /new  /u0  /u1  /server <name|off>  /model [model] [thinking]  /yolo  /url  /quit\n`);
+  console.log(`Commands: /new  /open <url>  /u0  /u1  /server <name|off>  /model [model] [thinking]  /yolo  /url  /quit\n`);
 
   const askNext = () => {
     const mTag = opts.mode !== "auto" ? `:${opts.mode}${opts.thinking ? "/" + opts.thinking : ""}` : "";
@@ -781,6 +809,18 @@ async function main() {
       if (text === "/new") {
         setSavedUrl(curState, opts.account, null);
         console.log("Started fresh conversation.");
+        return askNext();
+      }
+      if (text === "/open" || text.startsWith("/open ")) {
+        const raw = text.slice("/open".length).trim();
+        const parsed = parseGeminiChatUrl(raw);
+        if (!parsed) {
+          console.log("Usage: /open https://gemini.google.com/u/1/app/<chat-id>");
+          return askNext();
+        }
+        opts.account = parsed.account;
+        setSavedUrl(curState, parsed.account, parsed.url);
+        console.log(`已接管老对话（账号 /u/${parsed.account}）：${parsed.url}`);
         return askNext();
       }
       if (text === "/u0" || text === "/u1" || text.startsWith("/u ")) {
