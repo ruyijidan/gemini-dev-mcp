@@ -1,8 +1,8 @@
 # gemini-dev-mcp
 
-将 `gemini.google.com`（以及支持远程 MCP 的 ChatGPT、claude.ai 与本地 CLI 客户端）安全连接到远程 Linux/macOS 开发机的自托管 MCP 服务（StreamableHTTP + OAuth 2.1 + 工作站扩展工具 + 运行时安全门禁）。
+将 `gemini.google.com`（以及支持远程 MCP 的 ChatGPT、claude.ai 与本地 CLI 客户端）安全连接到远程 Linux/macOS 开发机的自托管 MCP 服务（StreamableHTTP + OAuth 2.1 + 工作站扩展工具 + 运行时安全门禁），并附带终端 CLI 工具 **`gdev`**，让你在服务器或本机终端里像 CLI Agent 一样直接使用网页版 Gemini 会员额度。
 
-> 本项目基于开源项目 [iazrael/airlock-mcp](https://github.com/iazrael/airlock-mcp) 二次开发与增强，保留其 OAuth 2.1、隐蔽路径前缀、部署者验证、流式脱敏与审计日志底座，新增可选 `shell_exec`、`read_image`、`ego_browser`、自定义显示名（`MCP_SERVER_NAME`）以及 Tailscale Funnel 零域名 HTTPS 部署方案，内置 77 条 Vitest 自动化测试。
+> 本项目基于开源项目 [iazrael/airlock-mcp](https://github.com/iazrael/airlock-mcp) 二次开发与增强，保留其 OAuth 2.1、隐蔽路径前缀、部署者验证、流式脱敏与审计日志底座，新增可选 `shell_exec`、`read_image`、`ego_browser`、自定义显示名（`MCP_SERVER_NAME`）、Tailscale Funnel 零域名 HTTPS 部署方案以及终端交互工具 `gdev`，内置 77 条 Vitest 自动化测试。
 
 ## 核心能力（19 个工具）
 
@@ -90,6 +90,38 @@ npm run makelink
 
 打开 `https://gemini.google.com/apps` → **自定义（创建自定义应用）** → 填入 `https://<domain>/<MCP_PATH_SECRET>/mcp` → 按引导完成 OAuth 授权（在服务器执行 `npm run airlock -- approve-code` 获取一次性验证码）→ 即可在对话中输入 `@DevBox`（从下拉列表点选）直接操作服务器。
 
+> **注意**：在 `gemini.google.com` 调用自定义 MCP 时，模式选择器需保持 **「自动 / Auto」**（手动切到实验模式可能导致拒绝调用外部工具）。
+
+## 终端交互 CLI（`gdev`）
+
+仓库内置了 [`bin/gdev.mjs`](bin/gdev.mjs)，配合已登录 `gemini.google.com` 的 `ego-browser`（本机或经 SSH 桥接），可在终端里以 **交互式 REPL** 或 **单次命令** 直接调用网页版 Gemini + `@<MCP_SERVER_NAME>`：
+
+```bash
+# 安装到 PATH（或直接执行 npm link）
+ln -sf "$(pwd)/bin/gdev.mjs" /usr/local/bin/gdev
+
+# 若在另一台终端机器独立安装，可写入 ~/.config/gdev/config.env：
+# GDEV_SERVER=DevBox
+# GDEV_ACCOUNT=1
+
+# 1. 启动交互式 REPL（支持 /new、/u0、/u1、/server、/mode、/yolo、/url、/quit）
+gdev
+
+# 2. 单次命令行执行（-y 自动点「允许一次」，--always-allow 自动点「始终允许」）
+gdev -y "列出当前工作区项目，并检查 GPU 与磁盘使用情况"
+
+# 3. 接着上一轮继续多轮追问（-c 复用最近一次对话 URL）
+gdev -c -y "针对刚才的输出给出排查建议"
+
+# 4. 切换不同 Google 账号槽位（如 /u/0/ 与 /u/1/）
+gdev --u0 -y "用账号 0 检查主分支最新提交"
+
+# 5. 关闭后台浏览器任务空间
+gdev --close
+```
+
+`gdev` 会自动处理 `@<server>` 胶囊选中、自动切回支持 MCP 的「自动 / Auto」模式，并支持在终端中交互审批或通过 `-y` 自动放行工具调用。
+
 ## 日常管理命令
 
 ```bash
@@ -102,5 +134,5 @@ npm run airlock -- audit                # 查看最近审计记录
 
 ## 更多文档
 
-- **[服务器部署、多账号接入与运维手册](docs/SERVER_USAGE.md)**
+- **[服务器部署、多账号接入、终端 `gdev` 与运维手册](docs/SERVER_USAGE.md)**
 - **[系统架构、OAuth 2.1 与安全机制详解](docs/README.md)**

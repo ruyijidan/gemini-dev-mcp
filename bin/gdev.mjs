@@ -1,0 +1,676 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+
+const STATE_DIR = path.join(os.homedir(), ".cache", "gdev");
+const STATE_FILE = path.join(STATE_DIR, "state.json");
+const USER_CONFIG_FILE = path.join(os.homedir(), ".config", "gdev", "config.env");
+const SPACE_NAME = process.env.GDEV_SPACE || "gdev-cli";
+const EGO_BIN = process.env.GDEV_EGO_BIN || "ego-browser";
+
+function parseEnvFile(filePath) {
+  const out = {};
+  try {
+    if (!fs.existsSync(filePath)) return out;
+    for (const raw of fs.readFileSync(filePath, "utf8").split("\n")) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+      if (!m) continue;
+      out[m[1]] = m[2].trim().replace(/^["']|["']$/g, "");
+    }
+  } catch {}
+  return out;
+}
+
+function loadDefaults() {
+  const userCfg = parseEnvFile(USER_CONFIG_FILE);
+  let repoEnv = {};
+  try {
+    const repoEnvPath = path.resolve(path.dirname(fs.realpathSync(process.argv[1])), "..", ".env");
+    repoEnv = parseEnvFile(repoEnvPath);
+  } catch {}
+  return {
+    server: process.env.GDEV_SERVER ?? userCfg.GDEV_SERVER ?? repoEnv.MCP_SERVER_NAME ?? "Airlock",
+    account: process.env.GDEV_ACCOUNT ?? userCfg.GDEV_ACCOUNT ?? "1",
+    mode: process.env.GDEV_MODE ?? userCfg.GDEV_MODE ?? "auto",
+    yolo: (process.env.GDEV_YOLO ?? userCfg.GDEV_YOLO ?? "0") === "1",
+  };
+}
+
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function saveState(st) {
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2) + "\n", { mode: 0o600 });
+}
+
+function printHelp() {
+  console.log(`gdev - Terminal CLI for gemini.google.com + remote MCP (@Server)
+
+Usage:
+  gdev                          Start interactive REPL (like agy)
+  gdev "your prompt"            One-shot prompt (starts a new chat unless -c)
+  gdev -c "follow-up prompt"    Continue the last Gemini conversation
+
+Options:
+  -p, --prompt <text>           One-shot prompt text
+  -c, --continue                Continue last saved conversation URL
+  -n, --new                     Force a brand-new conversation
+  -u, --account <0|1|...>       Google account slot (/u/0/, /u/1/; default: GDEV_ACCOUNT or 1)
+  --u0 / --u1                   Shortcut for -u 0 / -u 1
+  -s, --server <name>           MCP connector @name to attach (default: GDEV_SERVER / MCP_SERVER_NAME / Airlock)
+  --no-mention                  Send prompt without @<server> prefix
+  -m, --mode <auto|keep|name>   Gemini mode selector (default: auto when @server enabled; keep leaves UI as-is)
+  -y, --yolo                    Auto-approve tool confirmation prompts ("允许一次" / "Allow once")
+  --always-allow                Auto-click "始终允许" / "Always allow" on tool prompts
+  -t, --timeout <sec>           Max wait seconds per turn (default: 240)
+  --close                       Close the background ego-browser gdev task space and exit
+  -h, --help                    Show this help
+
+Interactive REPL commands:
+  /new                          Start a new conversation
+  /u0, /u1, /u <n>              Switch Google account slot (e.g. Pro <-> Ultra)
+  /server <name|off>            Change or disable @<server> mention
+  /mode <auto|keep|name>        Switch Gemini mode (MCP tools require Auto/自动)
+  /yolo                         Toggle auto-approve tool prompts
+  /url                          Show current Gemini conversation URL
+  /quit, /exit                  Close browser task space and exit
+
+Environment / ~/.config/gdev/config.env:
+  GDEV_SERVER   Default MCP server name (default: MCP_SERVER_NAME from .env or Airlock)
+  GDEV_ACCOUNT  Default Google account index (default: 1)
+  GDEV_MODE     Default Gemini mode (default: auto; MCP requires Auto/自动)
+  GDEV_YOLO     Set to 1 to auto-approve tool prompts by default
+`);
+}
+
+function parseArgs(argv) {
+  const defaults = loadDefaults();
+  const opts = {
+    prompt: "",
+    cont: false,
+    forceNew: false,
+    account: defaults.account,
+    server: defaults.server,
+    mode: defaults.mode,
+    noMention: false,
+    yolo: defaults.yolo,
+    alwaysAllow: false,
+    timeoutSec: 240,
+    closeOnly: false,
+    help: false,
+  };
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-h" || a === "--help") opts.help = true;
+    else if (a === "-c" || a === "--continue") opts.cont = true;
+    else if (a === "-n" || a === "--new") opts.forceNew = true;
+    else if (a === "-y" || a === "--yolo" || a === "--dangerously-skip-permissions") opts.yolo = true;
+    else if (a === "--always-allow") { opts.yolo = true; opts.alwaysAllow = true; }
+    else if (a === "--no-mention") opts.noMention = true;
+    else if (a === "--close") opts.closeOnly = true;
+    else if (a === "--u0") opts.account = "0";
+    else if (a === "--u1") opts.account = "1";
+    else if ((a === "-u" || a === "--account") && i + 1 < argv.length) opts.account = argv[++i];
+    else if ((a === "-s" || a === "--server") && i + 1 < argv.length) opts.server = argv[++i];
+    else if ((a === "-m" || a === "--mode") && i + 1 < argv.length) opts.mode = argv[++i];
+    else if ((a === "-t" || a === "--timeout") && i + 1 < argv.length) opts.timeoutSec = Number(argv[++i]) || 240;
+    else if ((a === "-p" || a === "--prompt") && i + 1 < argv.length) rest.push(argv[++i]);
+    else if (a.startsWith("-")) {
+      console.error(`Unknown option: ${a}`);
+      process.exit(2);
+    } else {
+      rest.push(a);
+    }
+  }
+  opts.prompt = rest.join(" ").trim();
+  return opts;
+}
+
+function runEgoScript(jsCode, timeoutMs = 300_000) {
+  const res = spawnSync(EGO_BIN, ["nodejs"], {
+    input: jsCode,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (res.error) {
+    throw new Error(`Failed to execute ${EGO_BIN}: ${res.error.message}`);
+  }
+  const stdout = res.stdout || "";
+  const stderr = res.stderr || "";
+  const combined = stdout + "\n" + stderr;
+  const marker = "__GDEV_JSON__";
+  const idx = combined.lastIndexOf(marker);
+  if (idx === -1) {
+    throw new Error(`ego-browser failed (code ${res.status}):\n${(stderr || stdout).trim().slice(-1500)}`);
+  }
+  const tail = combined.slice(idx + marker.length).trim();
+  const firstLine = tail.split("\n")[0].trim();
+  return JSON.parse(firstLine);
+}
+
+function closeSpace() {
+  const js = `
+const spaces = await listTaskSpaces();
+const found = spaces.find(s => s.name === ${JSON.stringify(SPACE_NAME)});
+if (found) {
+  let task;
+  try { task = await useTaskSpace(${JSON.stringify(SPACE_NAME)}); }
+  catch { task = await claimTaskSpace(${JSON.stringify(SPACE_NAME)}); }
+  await task.finish({ keep: [] });
+}
+console.log("__GDEV_JSON__" + JSON.stringify({ closed: !!found }));
+`;
+  return runEgoScript(js, 30_000);
+}
+
+// Serialized via .toString() and executed inside ego-browser nodejs runtime.
+// Must remain self-contained (no references to outer module scope).
+async function ensureGeminiMode(page, requestedMode) {
+  if (!requestedMode || requestedMode.toLowerCase() === "keep") return null;
+  const wantAuto = /^(auto|自动)$/i.test(requestedMode);
+  const currentBtn = await page.evaluate(() => {
+    const names = ["自动", "Auto", "Neon", "Carbon", "Helium", "Fast", "Thinking", "Pro"];
+    for (const b of document.querySelectorAll("button")) {
+      const txt = (b.innerText || "").replace(/\s+/g, " ").trim();
+      const hit = names.find((n) => txt === n || txt.startsWith(n + " "));
+      if (hit) return { text: txt, matched: hit };
+    }
+    return null;
+  });
+  if (!currentBtn) return null;
+  if (wantAuto && /^(自动|Auto)$/i.test(currentBtn.matched)) return currentBtn.matched;
+  if (!wantAuto && currentBtn.text.toLowerCase().includes(requestedMode.toLowerCase())) return currentBtn.matched;
+
+  try {
+    await page.click(`loc=role:button[name*="${currentBtn.matched}"]`, { timeout: 2000 });
+    await page.waitForTimeout(500);
+    const switched = await page.evaluate(({ target, isAuto }) => {
+      const items = [
+        ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item'),
+      ];
+      const hit = items.find((el) => {
+        const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+        if (isAuto) return /^(自动|Auto)\b/i.test(t) || t.includes("自动 根据需求");
+        return t.toLowerCase().includes(target.toLowerCase());
+      });
+      if (hit) {
+        hit.click();
+        return (hit.innerText || "").replace(/\s+/g, " ").trim();
+      }
+      return null;
+    }, { target: requestedMode, isAuto: wantAuto });
+    if (switched) {
+      await page.waitForTimeout(600);
+      return switched;
+    }
+    await page.keyboard.press("Escape");
+  } catch {}
+  return currentBtn.matched;
+}
+
+// Serialized via .toString() and executed inside ego-browser nodejs runtime.
+// Must remain self-contained (no references to outer module scope).
+async function pollForReply(page, initialState, approveMode, timeoutSec, initialApproved, initialPreClickMsg) {
+  const approvedTools = [...initialApproved];
+  let pendingConfirm = null;
+  let lastText = "";
+  let preClickMsg = initialPreClickMsg || "";
+  let postClickTicks = initialApproved.length > 0 ? 1 : 0;
+  let sawStopAfterClick = false;
+  let stableTicks = 0;
+  let finalUrl = await page.url();
+  let timedOut = true;
+  const CONFIRM_CARD_RE = /要允许 Gemini 使用|Allow Gemini to use/i;
+
+  async function clickButtonByText(targetText) {
+    const safeText = targetText.replace(/"/g, '\\"');
+    try {
+      await page.click(`loc=role:button[name="${safeText}"] >> nth=-1`);
+      return true;
+    } catch {
+      return await page.evaluate((t) => {
+        const matches = [...document.querySelectorAll("button")].filter(
+          (el) => !el.disabled && el.textContent.replace(/\s+/g, " ").trim() === t
+        );
+        const btn = matches[matches.length - 1];
+        if (!btn) return false;
+        btn.click();
+        return true;
+      }, targetText);
+    }
+  }
+
+  for (let sec = 1; sec <= timeoutSec; sec++) {
+    await page.waitForTimeout(1000);
+    const st = await page.evaluate(() => {
+      const stopBtn = document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]');
+      const copies = document.querySelectorAll('button[aria-label="复制"], button[aria-label="Copy"]').length;
+      const msgs = [...document.querySelectorAll("message-content")].map((e) => e.innerText.trim());
+      const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : "";
+      const btns = [...document.querySelectorAll("button")]
+        .map((b) => ({
+          text: b.textContent.replace(/\s+/g, " ").trim(),
+          disabled: !!b.disabled,
+        }))
+        .filter((b) => !b.disabled && /^(允许一次|始终允许|不允许|Allow once|Always allow|Don't allow|Allow)$/i.test(b.text));
+      let confirmPrompt = "";
+      if (btns.length > 0) {
+        const chatText = (document.querySelector("chat-window") || document.body).innerText;
+        confirmPrompt = chatText.slice(-500);
+      }
+      return {
+        url: location.href,
+        hasStop: !!stopBtn,
+        copies,
+        msgCount: msgs.length,
+        lastMsg,
+        confirmBtns: btns,
+        confirmPrompt,
+      };
+    });
+
+    finalUrl = st.url;
+    if (postClickTicks > 0) {
+      postClickTicks += 1;
+      if (st.hasStop) sawStopAfterClick = true;
+    }
+
+    if (st.confirmBtns.length > 0) {
+      if (approveMode === "none") {
+        pendingConfirm = {
+          prompt: st.confirmPrompt,
+          buttons: st.confirmBtns.map((b) => b.text),
+        };
+        timedOut = false;
+        break;
+      }
+      const wantAlways = approveMode === "always";
+      const pick =
+        st.confirmBtns.find((b) =>
+          wantAlways ? /^(始终允许|Always allow)$/i.test(b.text) : /^(允许一次|Allow once|Allow)$/i.test(b.text)
+        ) ||
+        st.confirmBtns.find((b) => /^(允许一次|始终允许|Allow once|Always allow|Allow)$/i.test(b.text));
+      if (pick) {
+        await page.waitForTimeout(500);
+        preClickMsg = st.lastMsg;
+        approvedTools.push({ sec, button: pick.text });
+        await clickButtonByText(pick.text);
+        lastText = "";
+        stableTicks = 0;
+        postClickTicks = 1;
+        sawStopAfterClick = false;
+        await page.waitForTimeout(2000);
+        continue;
+      }
+    }
+
+    const isConfirmCard = CONFIRM_CARD_RE.test(st.lastMsg);
+    const isStalePreClick =
+      postClickTicks > 0 && !sawStopAfterClick && postClickTicks < 18 && st.lastMsg === preClickMsg;
+    const hasNewCopy = st.copies > initialState.copies;
+    const hasNewMsg =
+      st.lastMsg.length > 0 &&
+      !isConfirmCard &&
+      (st.msgCount > initialState.msgs || st.lastMsg !== initialState.lastMsg);
+    const needStable = approvedTools.length > 0 ? 2 : 1;
+
+    if (!st.hasStop && !isStalePreClick && hasNewCopy && hasNewMsg) {
+      if (st.lastMsg === lastText) {
+        stableTicks += 1;
+      } else {
+        lastText = st.lastMsg;
+        stableTicks = 0;
+      }
+      if (stableTicks >= needStable) {
+        timedOut = false;
+        break;
+      }
+    } else if (st.lastMsg && !isConfirmCard) {
+      lastText = st.lastMsg;
+    }
+  }
+
+  return {
+    ok: !timedOut && !pendingConfirm,
+    timedOut,
+    url: finalUrl,
+    approvedTools,
+    pendingConfirm,
+    response: lastText,
+  };
+}
+
+function sendTurn({ prompt, targetUrl, account, server, attachMention, mode, approveMode, timeoutSec }) {
+  const effectiveServer = attachMention && !prompt.trim().startsWith("@") ? server : "";
+  const cfg = {
+    spaceName: SPACE_NAME,
+    prompt,
+    targetUrl: targetUrl || `https://gemini.google.com/u/${account}/app`,
+    server: effectiveServer,
+    mode: effectiveServer && (!mode || mode === "auto") ? "auto" : mode || "keep",
+    approveMode, // "none" | "once" | "always"
+    timeoutSec: Math.max(15, Math.min(timeoutSec || 240, 600)),
+  };
+
+  const js = `
+const CFG = ${JSON.stringify(cfg)};
+
+${ensureGeminiMode.toString()}
+
+${pollForReply.toString()}
+
+async function getSpace() {
+  const spaces = await listTaskSpaces();
+  const existing = spaces.find(s => s.name === CFG.spaceName);
+  if (!existing) return await createTaskSpace(CFG.spaceName);
+  if (existing.state === "finished") return await claimTaskSpace(CFG.spaceName);
+  if (existing.state === "user_control") return await takeOverTaskSpace(CFG.spaceName);
+  return await useTaskSpace(CFG.spaceName);
+}
+
+const task = await getSpace();
+let page = task.page("p1");
+let curUrl = "";
+try {
+  curUrl = await page.url();
+} catch {
+  page = await task.newPage();
+}
+
+const normCur = (curUrl || "").split("?")[0];
+const normTarget = CFG.targetUrl.split("?")[0];
+if (normCur !== normTarget) {
+  await page.goto(CFG.targetUrl, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => !!document.querySelector('[role="textbox"]'), undefined, { timeout: 25000 });
+  await page.waitForTimeout(1200);
+}
+
+const activeMode = await ensureGeminiMode(page, CFG.mode);
+
+const initialState = await page.evaluate(() => {
+  const msgs = [...document.querySelectorAll("message-content")].map((e) => e.innerText.trim());
+  return {
+    copies: document.querySelectorAll('button[aria-label="复制"], button[aria-label="Copy"]').length,
+    msgs: msgs.length,
+    lastMsg: msgs.length > 0 ? msgs[msgs.length - 1] : "",
+  };
+});
+
+await page.click('[role="textbox"]');
+await page.waitForTimeout(250);
+
+let mentionAttached = false;
+if (CFG.server) {
+  await page.keyboard.type("@" + CFG.server);
+  try {
+    await page.waitForSelector("css=.at-mentions-v2-item", { timeout: 5000 });
+    await page.waitForTimeout(700);
+    const matchIdx = await page.evaluate((srv) => {
+      const items = [...document.querySelectorAll(".at-mentions-v2-item")];
+      const idx = items.findIndex((el) => el.textContent && el.textContent.toLowerCase().includes(srv.toLowerCase()));
+      return idx >= 0 ? idx : 0;
+    }, CFG.server);
+    await page.click("css=.at-mentions-v2-item >> nth=" + matchIdx);
+    await page.waitForTimeout(350);
+    mentionAttached = await page.evaluate(() => !!document.querySelector('[data-at-mention-chip="true"]'));
+  } catch {
+    await page.keyboard.insertText(" ");
+  }
+}
+
+await page.keyboard.insertText((mentionAttached ? "" : " ") + CFG.prompt);
+await page.waitForTimeout(350);
+
+const sentViaBtn = await page.evaluate(() => {
+  const btn = document.querySelector('button[aria-label*="发送"], button[aria-label*="Send"]');
+  if (btn && !btn.disabled) { btn.click(); return true; }
+  return false;
+});
+if (!sentViaBtn) {
+  await page.keyboard.press("Enter");
+}
+
+const out = await pollForReply(page, initialState, CFG.approveMode, CFG.timeoutSec, [], "");
+console.log("__GDEV_JSON__" + JSON.stringify({ ...out, activeMode, mentionAttached, initialState }));
+`;
+  return runEgoScript(js, (cfg.timeoutSec + 45) * 1000);
+}
+
+function clickConfirmAndWait({ buttonText, initialState, approveMode, timeoutSec }) {
+  const cfg = {
+    spaceName: SPACE_NAME,
+    buttonText,
+    initialState: initialState || { copies: 0, msgs: 0, lastMsg: "" },
+    approveMode,
+    timeoutSec: Math.max(15, Math.min(timeoutSec || 240, 600)),
+  };
+
+  const js = `
+const CFG = ${JSON.stringify(cfg)};
+
+${pollForReply.toString()}
+
+const task = await useTaskSpace(CFG.spaceName);
+const page = task.page("p1");
+
+const preClickMsg = await page.evaluate(() => {
+  const msgs = [...document.querySelectorAll("message-content")].map((e) => e.innerText.trim());
+  return msgs.length > 0 ? msgs[msgs.length - 1] : "";
+});
+
+const safeText = CFG.buttonText.replace(/"/g, '\\\\"');
+try {
+  await page.click('loc=role:button[name="' + safeText + '"] >> nth=-1');
+} catch {
+  const ok = await page.evaluate((targetText) => {
+    const matches = [...document.querySelectorAll("button")].filter(
+      (el) => !el.disabled && el.textContent.replace(/\\s+/g, " ").trim() === targetText
+    );
+    const btn = matches[matches.length - 1];
+    if (!btn) return false;
+    btn.click();
+    return true;
+  }, CFG.buttonText);
+  if (!ok) throw new Error("Confirm button not found: " + CFG.buttonText);
+}
+
+await page.waitForTimeout(2000);
+const out = await pollForReply(
+  page,
+  CFG.initialState,
+  CFG.approveMode,
+  CFG.timeoutSec,
+  [{ sec: 0, button: CFG.buttonText }],
+  preClickMsg
+);
+console.log("__GDEV_JSON__" + JSON.stringify(out));
+`;
+  return runEgoScript(js, (cfg.timeoutSec + 45) * 1000);
+}
+
+async function askConfirmInteractive(rl, pending) {
+  const lines = pending.prompt.split("\n").map((s) => s.trim()).filter(Boolean).slice(-6).join("\n");
+  console.error(`\n[工具授权请求]\n${lines}`);
+  return new Promise((resolve) => {
+    rl.question("选择: [1] 允许一次  [2] 始终允许  [n] 不允许 > ", (ans) => {
+      const a = ans.trim().toLowerCase();
+      if (a === "2") resolve(pending.buttons.find((b) => /始终允许|Always allow/i.test(b)) || pending.buttons[0]);
+      else if (a === "n" || a === "no") resolve(pending.buttons.find((b) => /不允许|Don't allow/i.test(b)) || "不允许");
+      else resolve(pending.buttons.find((b) => /允许一次|Allow once|Allow/i.test(b)) || pending.buttons[0]);
+    });
+  });
+}
+
+async function executePrompt(opts, state, rl) {
+  const targetUrl =
+    !opts.forceNew && state.url && state.account === opts.account
+      ? state.url
+      : `https://gemini.google.com/u/${opts.account}/app`;
+  const approveMode = opts.alwaysAllow ? "always" : opts.yolo ? "once" : "none";
+  const attachMention = !opts.noMention && Boolean(opts.server);
+
+  process.stderr.write(`[gdev u${opts.account}${attachMention ? ` @${opts.server}` : ""}] 正在调用 Gemini...\n`);
+  let res = sendTurn({
+    prompt: opts.prompt,
+    targetUrl,
+    account: opts.account,
+    server: opts.server,
+    attachMention,
+    mode: opts.mode,
+    approveMode,
+    timeoutSec: opts.timeoutSec,
+  });
+  const initialState = res.initialState;
+  const totalApproved = [...(res.approvedTools || [])];
+
+  while (res.pendingConfirm) {
+    if (!rl) {
+      console.error(
+        "[gdev] Gemini 请求工具授权，但当前非交互模式；请加 -y / --yolo 重试，或在 Gemini 应用设置中将工具设为「始终允许」。"
+      );
+      console.error(res.pendingConfirm.prompt);
+      process.exit(3);
+    }
+    const chosen = await askConfirmInteractive(rl, res.pendingConfirm);
+    res = clickConfirmAndWait({
+      buttonText: chosen,
+      initialState,
+      approveMode,
+      timeoutSec: opts.timeoutSec,
+    });
+    if (res.approvedTools?.length) totalApproved.push(...res.approvedTools);
+  }
+
+  if (res.url && /\/app\/[a-z0-9]+/i.test(res.url)) {
+    state.url = res.url;
+    state.account = opts.account;
+    saveState(state);
+  }
+
+  if (totalApproved.length) {
+    process.stderr.write(`[gdev] 已确认工具调用 ${totalApproved.length} 次\n`);
+  }
+  if (res.timedOut) {
+    console.error(`[gdev] 等待超时（>${opts.timeoutSec}s），当前对话链接: ${res.url}`);
+    if (res.response) console.log(res.response);
+    return false;
+  }
+  console.log("\n" + res.response + "\n");
+  return true;
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+  if (opts.closeOnly) {
+    const r = closeSpace();
+    console.log(r.closed ? "Closed gdev browser session." : "No active gdev browser session.");
+    return;
+  }
+
+  const state = loadState();
+
+  // One-shot mode
+  if (opts.prompt) {
+    if (!opts.cont) opts.forceNew = true;
+    const ok = await executePrompt(opts, state, null);
+    process.exit(ok ? 0 : 1);
+  }
+
+  // Interactive REPL mode (like agy)
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  let curState =
+    opts.cont && state.url && state.account === opts.account
+      ? { ...state }
+      : { account: opts.account, url: null };
+
+  console.log(
+    `gdev interactive mode (account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, mode: ${opts.mode}, yolo: ${opts.yolo ? "on" : "off"})`
+  );
+  console.log(`Commands: /new  /u0  /u1  /server <name|off>  /mode <auto|keep|name>  /yolo  /url  /quit\n`);
+
+  const askNext = () => {
+    const label = `gdev [u${opts.account}${!opts.noMention && opts.server ? ":@" + opts.server : ""}${opts.yolo ? ":yolo" : ""}] > `;
+    rl.question(label, async (line) => {
+      const text = line.trim();
+      if (!text) return askNext();
+      if (text === "/quit" || text === "/exit") {
+        try { closeSpace(); } catch {}
+        rl.close();
+        return;
+      }
+      if (text === "/new") {
+        curState = { account: opts.account, url: null };
+        saveState(curState);
+        console.log("Started fresh conversation.");
+        return askNext();
+      }
+      if (text === "/u0" || text === "/u1" || text.startsWith("/u ")) {
+        const nextAcc = text === "/u0" ? "0" : text === "/u1" ? "1" : text.slice(3).trim();
+        opts.account = nextAcc;
+        curState = { account: opts.account, url: null };
+        saveState(curState);
+        console.log(`Switched to Google account /u/${opts.account} (new chat).`);
+        return askNext();
+      }
+      if (text.startsWith("/server")) {
+        const val = text.slice("/server".length).trim();
+        if (!val || val === "off") {
+          opts.noMention = true;
+          console.log("Disabled @server mention.");
+        } else {
+          opts.server = val;
+          opts.noMention = false;
+          console.log(`Using @${opts.server}.`);
+        }
+        return askNext();
+      }
+      if (text.startsWith("/mode")) {
+        const val = text.slice("/mode".length).trim();
+        opts.mode = val || "auto";
+        console.log(`Gemini mode preference: ${opts.mode}`);
+        return askNext();
+      }
+      if (text === "/yolo") {
+        opts.yolo = !opts.yolo;
+        console.log(`Auto-approve tool calls: ${opts.yolo ? "ON" : "OFF"}`);
+        return askNext();
+      }
+      if (text === "/url") {
+        console.log(curState.url || `https://gemini.google.com/u/${opts.account}/app (new)`);
+        return askNext();
+      }
+
+      try {
+        opts.prompt = text;
+        opts.forceNew = !curState.url;
+        await executePrompt(opts, curState, rl);
+      } catch (e) {
+        console.error("[gdev error]", e instanceof Error ? e.message : String(e));
+      }
+      askNext();
+    });
+  };
+  askNext();
+}
+
+main().catch((e) => {
+  console.error("[gdev fatal]", e instanceof Error ? e.message : String(e));
+  process.exit(1);
+});

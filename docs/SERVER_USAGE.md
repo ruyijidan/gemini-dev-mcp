@@ -1,23 +1,23 @@
 # 服务器部署与使用指南（`gemini-dev-mcp`）
 
-本文说明如何在 Linux 开发服务器上部署、运维 `gemini-dev-mcp`，并通过 **Tailscale Funnel**（零域名免费固定 HTTPS）或 **Cloudflare Tunnel** 接入 `gemini.google.com`（同样适用于支持远程 MCP 的 ChatGPT / claude.ai 及本地 CLI 客户端）。
+本文说明如何在 Linux 开发服务器上部署、运维 `gemini-dev-mcp`，并通过 **Tailscale Funnel**（零域名免费固定 HTTPS）或 **Cloudflare Tunnel** 接入 `gemini.google.com`（同样适用于支持远程 MCP 的 ChatGPT / claude.ai 及本地 CLI 客户端），以及如何在终端里使用内置 **`gdev`** CLI 像 CLI Agent 一样交互。
 
 ---
 
 ## 1. 整体架构
 
 ```text
-gemini.google.com / ChatGPT / claude.ai (云端客户端)
-        │  HTTPS + OAuth 2.1 (PKCE + 隐蔽随机路径前缀)
-        ▼
-Tailscale Funnel (https://<host>.<tailnet>.ts.net) 或 Cloudflare Tunnel
-        │  HTTP 127.0.0.1:<PORT>
-        ▼
-gemini-dev-mcp (systemd / PM2 常驻服务)
-        ├─ 文件与搜索: list_projects / list_dir / read_files / search_text / edit_files / create_file / delete_file
-        ├─ 受控 Git & 检查: git_read / git_write / git_push / project_check
-        ├─ 异步任务: job_start / job_status / job_log / job_list / job_stop
-        └─ 可选工作站扩展: shell_exec / read_image / ego_browser
+终端 gdev CLI ──(可选，通过 ego-browser 驱动)──▶ gemini.google.com / ChatGPT / claude.ai
+                                                       │  HTTPS + OAuth 2.1 (PKCE + 隐蔽随机路径前缀)
+                                                       ▼
+                                       Tailscale Funnel (https://<host>.<tailnet>.ts.net) 或 Cloudflare Tunnel
+                                                       │  HTTP 127.0.0.1:<PORT>
+                                                       ▼
+                                       gemini-dev-mcp (systemd / PM2 常驻服务)
+                                         ├─ 文件与搜索: list_projects / list_dir / read_files / search_text / edit_files / create_file / delete_file
+                                         ├─ 受控 Git & 检查: git_read / git_write / git_push / project_check
+                                         ├─ 异步任务: job_start / job_status / job_log / job_list / job_stop
+                                         └─ 可选工作站扩展: shell_exec / read_image / ego_browser
 ```
 
 - **服务定位**：`gemini-dev-mcp` 是运行在开发机/服务器上的 **MCP 服务端**，由云端网页版 AI 通过公网 HTTPS 回调触发；所有请求均落在 `data/audit.log` 审计日志中。
@@ -155,14 +155,54 @@ systemctl is-active gemini-dev-mcp.service
 
 ---
 
-## 4. 在对话中怎么用
+## 4. 使用方式（网页端 & 终端 CLI `gdev`）
+
+### 4.1 在网页端对话中直接用
 
 - 输入 **`@<你的名称>`** 时，务必从弹出的菜单中**点选应用胶囊**，并在同一条消息中写明任务（仅发纯文本 `@名称` 不会触发工具）。
+- **模型模式要求**：请保持 Gemini 处于 **「自动 / Auto」** 模式（手动切到实验模式可能导致拒绝调用外部 MCP）。
 - 常用用法：
   - **浏览与改代码**：`@DevBox 列出当前项目，检查主分支状态并分析 src/app.ts`
   - **执行命令与跨机操作**：`@DevBox 用 shell_exec 跑测试，耗时久的话转后台并返回 job_id`
   - **查看渲染图/截图**：`@DevBox 用 read_image 查看 /tmp/result.png`
   - **操作已登录网页（开启 `ego_browser` 时）**：`@DevBox 先调 ego_browser(action="skill") 读指南，再打开目标文档提取正文`
+
+### 4.2 在终端中用 `gdev`（类 CLI Agent 交互体验）
+
+如果本机（或服务器经 SSH 桥接）已可用 `ego-browser` 并登录 `gemini.google.com`，可以直接安装 `gdev`：
+
+```bash
+# 服务器本机安装（自动读取仓库 .env 中的 MCP_SERVER_NAME）
+ln -sf /opt/gemini-dev-mcp/bin/gdev.mjs /usr/local/bin/gdev
+
+# 独立终端机器安装（如个人笔记本）
+install -m 755 bin/gdev.mjs ~/.local/bin/gdev
+mkdir -p ~/.config/gdev
+cat > ~/.config/gdev/config.env <<'EOF'
+GDEV_SERVER=DevBox
+GDEV_ACCOUNT=1
+EOF
+chmod 600 ~/.config/gdev/config.env
+```
+
+常用命令：
+
+```bash
+# 交互式多轮会话（支持 /new /u0 /u1 /server /mode /yolo /url /quit）
+gdev
+
+# 单次执行并自动点击「允许一次」
+gdev -y "检查当前工作区项目和 git 分支状态"
+
+# 继续上一轮对话（复用上次对话 URL；纯文本追问可加 --no-mention）
+gdev -c -y "把刚发现的改动总结成 PR 描述"
+
+# 临时切换账号槽位或服务器名
+gdev --u0 -s DevBox -y "运行项目单元测试"
+
+# 清理后台浏览器任务空间
+gdev --close
+```
 
 ---
 
@@ -184,7 +224,7 @@ tail -f /opt/gemini-dev-mcp/data/audit.log
 
 # 授权管理（免重启生效）
 npm run airlock -- grants list            # 查看全部活跃授权与到期时间
-npm run airlock -- grants revoke <grantId># 立即吊销授权并关闭活跃会话
+npm run airlock -- grants revoke <id>     # 立即吊销授权并关闭活跃会话
 npm run airlock -- clients list           # 查看已注册 OAuth 客户端
 npm run airlock -- approve-code           # 签发一次性部署者批准码
 npm run makelink                          # 输出公网/本机接入链接及各 CLI 接入命令
@@ -200,7 +240,8 @@ npm run makelink                          # 输出公网/本机接入链接及�
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| 发 `@DevBox` 后 Gemini 当纯文本回复 | 1）未从 `@` 下拉列表点选应用胶囊，或未跟具体任务；2）浏览器当前是多账号下的另一个账号（`/u/0/` vs `/u/1/`），该账号尚未绑定此 MCP。 |
+| 发 `@DevBox` 后 Gemini 回复「我只是一个语言模型」或当纯文本回复 | 1）检查 Gemini 顶部/输入框旁的模式是否为 **「自动 / Auto」**（实测手动选择 `Neon`、`Carbon` 等实验模式不会触发自定义 MCP）；2）确认是从 `@` 下拉列表点选应用胶囊而非纯文本；3）确认当前 Google 账号槽位（`/u/0/` vs `/u/1/`）已绑定此 MCP。 |
 | 端口冲突启动失败 | 修改 `.env` 中 `PORT`（如 `8789`），同步更新 `tailscale funnel --bg <PORT>` 并重启服务。 |
 | 改了 `MCP_SERVER_NAME` 但 Gemini 名称未变 | Gemini 会在绑定时缓存标识名；在 Gemini 详情页移除旧连接后用同一链接重新关联即可刷新名称，并顺手 `grants revoke` 清理旧授权。 |
 | 长期未用提示授权失效 | 后台续期规则为连续闲置 30 天或最长 90 天到期；重新走一次 OAuth 授权并用 `approve-code` 确认即可。 |
+| 多用户目录报 `GIT_FAILED`（`dubious ownership`） | 若工作区目录属主与运行服务用户不同，可执行 `git config --global --add safe.directory '*'` 或添加对应路径。 |
