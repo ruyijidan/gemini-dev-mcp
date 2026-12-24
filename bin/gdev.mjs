@@ -576,9 +576,24 @@ async function getSpace() {
   const spaces = await listTaskSpaces();
   const existing = spaces.find(s => s.name === CFG.spaceName);
   if (!existing) return await createTaskSpace(CFG.spaceName);
-  if (existing.state === "finished") return await claimTaskSpace(CFG.spaceName);
-  if (existing.state === "user_control") return await takeOverTaskSpace(CFG.spaceName);
-  return await useTaskSpace(CFG.spaceName);
+  if (existing.ownership === "user" || existing.state === "finished") {
+    return await claimTaskSpace(CFG.spaceName);
+  }
+  if (existing.state === "user_control") {
+    return await takeOverTaskSpace(CFG.spaceName);
+  }
+  try {
+    return await useTaskSpace(CFG.spaceName);
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/no longer assigned|claimTaskSpace|ended/i.test(msg)) {
+      return await claimTaskSpace(CFG.spaceName);
+    }
+    if (/user_control|takeOverTaskSpace/i.test(msg)) {
+      return await takeOverTaskSpace(CFG.spaceName);
+    }
+    throw e;
+  }
 }
 
 const task = await getSpace();
