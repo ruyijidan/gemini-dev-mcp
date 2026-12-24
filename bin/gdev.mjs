@@ -36,7 +36,7 @@ function loadDefaults() {
   return {
     server: process.env.GDEV_SERVER ?? userCfg.GDEV_SERVER ?? repoEnv.MCP_SERVER_NAME ?? "Airlock",
     account: process.env.GDEV_ACCOUNT ?? userCfg.GDEV_ACCOUNT ?? "1",
-    mode: process.env.GDEV_MODE ?? userCfg.GDEV_MODE ?? "auto",
+    mode: process.env.GDEV_MODE ?? userCfg.GDEV_MODE ?? "keep",
     thinking: process.env.GDEV_THINKING ?? userCfg.GDEV_THINKING ?? "",
     yolo: (process.env.GDEV_YOLO ?? userCfg.GDEV_YOLO ?? "0") === "1",
   };
@@ -183,7 +183,7 @@ Options:
   --u0 / --u1                   Shortcut for -u 0 / -u 1
   -s, --server <name>           MCP connector @name to attach (default: GDEV_SERVER / MCP_SERVER_NAME / Airlock)
   --no-mention                  Send prompt without @<server> prefix
-  -m, --model, --mode <name>    Gemini model/mode: auto | Helium | Neon | Carbon | keep (default: auto)
+  -m, --model, --mode <name>    Gemini model/mode: keep | auto | Helium | Neon | Carbon (default: keep)
   --thinking <low|medium|high>  Thinking level for Neon/Carbon (低 / 中 / 高)
   -y, --yolo                    Auto-approve tool confirmation prompts ("允许一次" / "允许" / "Allow once")
   --always-allow                Auto-click "始终允许" / "Always allow" on tool prompts
@@ -206,7 +206,7 @@ Interactive REPL commands:
 Environment / ~/.config/gdev/config.env:
   GDEV_SERVER   Default MCP server name (default: MCP_SERVER_NAME from .env or Airlock)
   GDEV_ACCOUNT  Default Google account index (default: 1)
-  GDEV_MODE     Default Gemini model/mode (default: auto; supports auto / Helium / Neon / Carbon / keep)
+  GDEV_MODE     Default Gemini model/mode (default: keep — preserves web chat's current model/thinking; or auto / Helium / Neon / Carbon)
   GDEV_THINKING Default thinking level for Neon/Carbon (low | medium | high)
   GDEV_YOLO     Set to 1 to auto-approve tool prompts by default
 `);
@@ -223,7 +223,7 @@ function parseArgs(argv) {
     listSessions: false,
     account: defaults.account,
     server: defaults.server,
-    mode: normalizeModel(defaults.mode || "auto"),
+    mode: normalizeModel(defaults.mode || "keep"),
     thinking: normalizeThinking(defaults.thinking) || "",
     noMention: false,
     yolo: defaults.yolo,
@@ -331,8 +331,8 @@ console.log("__GDEV_JSON__" + JSON.stringify({ closed: !!found }));
 // Serialized via .toString() and executed inside ego-browser nodejs runtime.
 // Must remain self-contained (no references to outer module scope).
 async function ensureGeminiMode(page, requestedMode, requestedThinking) {
-  if (!requestedMode || requestedMode.toLowerCase() === "keep") return { mode: "keep", thinking: "" };
-  const wantAuto = /^(auto|自动)$/i.test(requestedMode);
+  const keepMode = !requestedMode || requestedMode.toLowerCase() === "keep";
+  const wantAuto = !keepMode && /^(auto|自动)$/i.test(requestedMode);
 
   async function realClickPoint(pt) {
     if (!pt) return false;
@@ -372,10 +372,22 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
   }
 
   let currentBtn = await findModeButton();
-  if (!currentBtn) return { mode: null, thinking: "" };
+  if (!currentBtn) return { mode: keepMode ? "keep" : null, thinking: "", isAuto: false, aria: "" };
+
+  // In keep mode with no explicit thinking override, do NOT touch the model selector at all
+  if (keepMode && !requestedThinking) {
+    return {
+      mode: currentBtn.matched,
+      thinking: "",
+      isAuto: /^(自动|Auto)$/i.test(currentBtn.matched),
+      aria: currentBtn.aria,
+    };
+  }
 
   let activeMode = currentBtn.matched;
-  const alreadyMatches = wantAuto
+  const alreadyMatches = keepMode
+    ? true
+    : wantAuto
     ? /^(自动|Auto)$/i.test(currentBtn.matched)
     : currentBtn.text.toLowerCase().includes(requestedMode.toLowerCase());
 
@@ -464,7 +476,8 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
   }
 
   const finalBtn = await findModeButton();
-  return { mode: activeMode, thinking: activeThinking, aria: finalBtn ? finalBtn.aria : "" };
+  const isFinalAuto = finalBtn ? /^(自动|Auto)$/i.test(finalBtn.matched) : wantAuto;
+  return { mode: activeMode, thinking: activeThinking, isAuto: isFinalAuto, aria: finalBtn ? finalBtn.aria : "" };
 }
 
 // Serialized via .toString() and executed inside ego-browser nodejs runtime.
@@ -626,23 +639,14 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
 }
 
 function sendTurn({ prompt, targetUrl, account, server, attachMention, isNewChat, mode, thinking, approveMode, timeoutSec }) {
-  const isAutoMode = !mode || /^(auto|自动)$/i.test(mode);
   const userTypedAt = prompt.trim().startsWith("@");
-  // Attach @<server> chip ONLY on brand-new chats in Auto mode (or when user explicitly typed @).
-  // In Carbon/thinking modes or follow-up turns of an existing chat, forcing @<server> chip can cause
-  // Gemini to refuse or stall after tools/list; referencing the server name in plain text works cleanly.
-  const useAtChip = attachMention && !userTypedAt && isNewChat && isAutoMode;
-  const effectivePrompt =
-    attachMention && !useAtChip && !userTypedAt && isNewChat && server && !prompt.toLowerCase().includes(server.toLowerCase())
-      ? `用 ${server} 完成以下任务：${prompt}`
-      : prompt;
   const cfg = {
     spaceName: SPACE_NAME,
-    prompt: effectivePrompt,
+    prompt,
     targetUrl: targetUrl || `https://gemini.google.com/u/${account}/app`,
-    server: useAtChip ? server : "",
-    plainServerFallback: useAtChip ? server : "",
-    mode: mode || "auto",
+    attachMention: Boolean(attachMention && !userTypedAt && isNewChat && server),
+    serverName: server || "",
+    mode: mode || "keep",
     thinking: thinking || "",
     approveMode, // "none" | "once" | "always"
     timeoutSec: Math.max(15, Math.min(timeoutSec || 240, 600)),
@@ -751,8 +755,9 @@ const hadDraft = await page.evaluate(() => {
 if (hadDraft) await clearTextbox();
 
 let mentionAttached = false;
-if (CFG.server) {
-  await page.keyboard.type("@" + CFG.server, { delay: 25 });
+const shouldUseAtChip = Boolean(CFG.attachMention && CFG.serverName && activeMode && activeMode.isAuto);
+if (shouldUseAtChip) {
+  await page.keyboard.type("@" + CFG.serverName, { delay: 25 });
   try {
     await page.waitForSelector("css=.at-mentions-v2-item", { timeout: 4500 });
     await page.waitForTimeout(550);
@@ -762,7 +767,7 @@ if (CFG.server) {
       if (!hit) return null;
       const r = hit.getBoundingClientRect();
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    }, CFG.server);
+    }, CFG.serverName);
     if (chipPt) {
       await page.mouse.move(chipPt.x, chipPt.y);
       await page.waitForTimeout(80);
@@ -783,8 +788,8 @@ if (CFG.server) {
 }
 
 const finalInsert =
-  CFG.server && !mentionAttached && CFG.plainServerFallback && !CFG.prompt.toLowerCase().includes(CFG.plainServerFallback.toLowerCase())
-    ? "用 " + CFG.plainServerFallback + " 完成以下任务：" + CFG.prompt
+  CFG.attachMention && !mentionAttached && CFG.serverName && !CFG.prompt.toLowerCase().includes(CFG.serverName.toLowerCase())
+    ? "用 " + CFG.serverName + " 完成以下任务：" + CFG.prompt
     : (mentionAttached ? " " : "") + CFG.prompt;
 await page.keyboard.insertText(finalInsert);
 await page.waitForTimeout(350);
@@ -1027,7 +1032,12 @@ async function main() {
   console.log(`Commands: /resume [url|id|#]  /sessions  /new  /u0  /u1  /server <name|off>  /model [model] [thinking]  /yolo  /url  /quit\n`);
 
   const askNext = () => {
-    const mTag = opts.mode !== "auto" ? `:${opts.mode}${opts.thinking ? "/" + opts.thinking : ""}` : "";
+    const mTag =
+      opts.mode !== "keep"
+        ? `:${opts.mode}${opts.thinking ? "/" + opts.thinking : ""}`
+        : opts.thinking
+        ? `:${opts.thinking}`
+        : "";
     const label = `gdev [u${opts.account}${!opts.noMention && opts.server ? ":@" + opts.server : ""}${mTag}${opts.yolo ? ":yolo" : ""}] > `;
     rl.question(label, async (line) => {
       const text = line.trim();
