@@ -43,10 +43,28 @@ function loadDefaults() {
 
 function loadState() {
   try {
-    return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    const raw = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    const urls = { ...(raw.urls || {}) };
+    if (raw.url && raw.account && !urls[raw.account]) {
+      urls[raw.account] = raw.url;
+    }
+    return { ...raw, urls };
   } catch {
-    return {};
+    return { urls: {} };
   }
+}
+
+function getSavedUrl(state, account) {
+  return (state.urls && state.urls[account]) || (state.account === account ? state.url : null) || null;
+}
+
+function setSavedUrl(state, account, url) {
+  if (!state.urls) state.urls = {};
+  if (url) state.urls[account] = url;
+  else delete state.urls[account];
+  state.account = account;
+  state.url = url || null;
+  saveState(state);
 }
 
 function saveState(st) {
@@ -58,14 +76,14 @@ function printHelp() {
   console.log(`gdev - Terminal CLI for gemini.google.com + remote MCP (@Server)
 
 Usage:
-  gdev                          Start interactive REPL (like agy)
-  gdev "your prompt"            One-shot prompt (starts a new chat unless -c)
-  gdev -c "follow-up prompt"    Continue the last Gemini conversation
+  gdev                          Start interactive REPL (reuses last chat for this account unless -n)
+  gdev "your prompt"            One-shot prompt (reuses last chat for this account unless -n)
+  gdev -n "your prompt"         Force a brand-new Gemini conversation
 
 Options:
   -p, --prompt <text>           One-shot prompt text
-  -c, --continue                Continue last saved conversation URL
-  -n, --new                     Force a brand-new conversation
+  -c, --continue                Explicitly continue last saved conversation (now the default)
+  -n, --new                     Force a brand-new conversation (do not reuse last URL)
   -u, --account <0|1|...>       Google account slot (/u/0/, /u/1/; default: GDEV_ACCOUNT or 1)
   --u0 / --u1                   Shortcut for -u 0 / -u 1
   -s, --server <name>           MCP connector @name to attach (default: GDEV_SERVER / MCP_SERVER_NAME / Airlock)
@@ -233,7 +251,7 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
   let stableTicks = 0;
   let finalUrl = await page.url();
   let timedOut = true;
-  const CONFIRM_CARD_RE = /要允许 Gemini 使用|Allow Gemini to use/i;
+  const CONFIRM_CARD_RE = /要允许 Gemini 使用|Allow Gemini to use|Let Gemini use/i;
 
   async function clickButtonByText(targetText) {
     const safeText = targetText.replace(/"/g, '\\"');
@@ -265,7 +283,13 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
           text: b.textContent.replace(/\s+/g, " ").trim(),
           disabled: !!b.disabled,
         }))
-        .filter((b) => !b.disabled && /^(允许一次|始终允许|不允许|Allow once|Always allow|Don't allow|Allow)$/i.test(b.text));
+        .filter(
+          (b) =>
+            !b.disabled &&
+            /^(允许一次|始终允许|不允许|允许|拒绝|Allow once|Always allow|Don't allow|Allow|Deny|Reject|Decline)$/i.test(
+              b.text
+            )
+        );
       let confirmPrompt = "";
       if (btns.length > 0) {
         const chatText = (document.querySelector("chat-window") || document.body).innerText;
@@ -300,9 +324,9 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
       const wantAlways = approveMode === "always";
       const pick =
         st.confirmBtns.find((b) =>
-          wantAlways ? /^(始终允许|Always allow)$/i.test(b.text) : /^(允许一次|Allow once|Allow)$/i.test(b.text)
+          wantAlways ? /^(始终允许|Always allow)$/i.test(b.text) : /^(允许一次|允许|Allow once|Allow)$/i.test(b.text)
         ) ||
-        st.confirmBtns.find((b) => /^(允许一次|始终允许|Allow once|Always allow|Allow)$/i.test(b.text));
+        st.confirmBtns.find((b) => /^(允许一次|始终允许|允许|Allow once|Always allow|Allow)$/i.test(b.text));
       if (pick) {
         await page.waitForTimeout(500);
         preClickMsg = st.lastMsg;
@@ -504,21 +528,27 @@ console.log("__GDEV_JSON__" + JSON.stringify(out));
 async function askConfirmInteractive(rl, pending) {
   const lines = pending.prompt.split("\n").map((s) => s.trim()).filter(Boolean).slice(-6).join("\n");
   console.error(`\n[工具授权请求]\n${lines}`);
+  const hasAlways = pending.buttons.some((b) => /始终允许|Always allow/i.test(b));
+  const promptText = hasAlways
+    ? "选择: [1] 允许一次  [2] 始终允许  [n] 不允许 > "
+    : "选择: [1] 允许  [n] 拒绝 > ";
   return new Promise((resolve) => {
-    rl.question("选择: [1] 允许一次  [2] 始终允许  [n] 不允许 > ", (ans) => {
+    rl.question(promptText, (ans) => {
       const a = ans.trim().toLowerCase();
-      if (a === "2") resolve(pending.buttons.find((b) => /始终允许|Always allow/i.test(b)) || pending.buttons[0]);
-      else if (a === "n" || a === "no") resolve(pending.buttons.find((b) => /不允许|Don't allow/i.test(b)) || "不允许");
-      else resolve(pending.buttons.find((b) => /允许一次|Allow once|Allow/i.test(b)) || pending.buttons[0]);
+      if (a === "2" && hasAlways) {
+        resolve(pending.buttons.find((b) => /始终允许|Always allow/i.test(b)) || pending.buttons[0]);
+      } else if (a === "n" || a === "no") {
+        resolve(pending.buttons.find((b) => /不允许|拒绝|Don't allow|Deny|Reject|Decline/i.test(b)) || pending.buttons[pending.buttons.length - 1]);
+      } else {
+        resolve(pending.buttons.find((b) => /^(允许一次|允许|Allow once|Allow)$/i.test(b)) || pending.buttons[0]);
+      }
     });
   });
 }
 
 async function executePrompt(opts, state, rl) {
-  const targetUrl =
-    !opts.forceNew && state.url && state.account === opts.account
-      ? state.url
-      : `https://gemini.google.com/u/${opts.account}/app`;
+  const savedUrl = getSavedUrl(state, opts.account);
+  const targetUrl = !opts.forceNew && savedUrl ? savedUrl : `https://gemini.google.com/u/${opts.account}/app`;
   const approveMode = opts.alwaysAllow ? "always" : opts.yolo ? "once" : "none";
   const attachMention = !opts.noMention && Boolean(opts.server);
 
@@ -555,9 +585,7 @@ async function executePrompt(opts, state, rl) {
   }
 
   if (res.url && /\/app\/[a-z0-9]+/i.test(res.url)) {
-    state.url = res.url;
-    state.account = opts.account;
-    saveState(state);
+    setSavedUrl(state, opts.account, res.url);
   }
 
   if (totalApproved.length) {
@@ -586,22 +614,22 @@ async function main() {
 
   const state = loadState();
 
-  // One-shot mode
+  // One-shot mode: reuse last conversation for this account by default unless -n / --new is passed
   if (opts.prompt) {
-    if (!opts.cont) opts.forceNew = true;
     const ok = await executePrompt(opts, state, null);
     process.exit(ok ? 0 : 1);
   }
 
-  // Interactive REPL mode (like agy)
+  // Interactive REPL mode (like agy): reuse last conversation for this account unless -n / --new
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  let curState =
-    opts.cont && state.url && state.account === opts.account
-      ? { ...state }
-      : { account: opts.account, url: null };
+  let curState = state;
+  if (opts.forceNew) {
+    setSavedUrl(curState, opts.account, null);
+  }
 
+  const activeUrl = getSavedUrl(curState, opts.account);
   console.log(
-    `gdev interactive mode (account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, mode: ${opts.mode}, yolo: ${opts.yolo ? "on" : "off"})`
+    `gdev interactive mode (account: /u/${opts.account}, server: ${opts.noMention || !opts.server ? "off" : "@" + opts.server}, mode: ${opts.mode}, yolo: ${opts.yolo ? "on" : "off"}, chat: ${activeUrl ? "resumed" : "new"})`
   );
   console.log(`Commands: /new  /u0  /u1  /server <name|off>  /mode <auto|keep|name>  /yolo  /url  /quit\n`);
 
@@ -616,17 +644,15 @@ async function main() {
         return;
       }
       if (text === "/new") {
-        curState = { account: opts.account, url: null };
-        saveState(curState);
+        setSavedUrl(curState, opts.account, null);
         console.log("Started fresh conversation.");
         return askNext();
       }
       if (text === "/u0" || text === "/u1" || text.startsWith("/u ")) {
         const nextAcc = text === "/u0" ? "0" : text === "/u1" ? "1" : text.slice(3).trim();
         opts.account = nextAcc;
-        curState = { account: opts.account, url: null };
-        saveState(curState);
-        console.log(`Switched to Google account /u/${opts.account} (new chat).`);
+        const reused = getSavedUrl(curState, opts.account);
+        console.log(`Switched to Google account /u/${opts.account} (${reused ? "resumed last chat" : "new chat"}).`);
         return askNext();
       }
       if (text.startsWith("/server")) {
@@ -653,13 +679,13 @@ async function main() {
         return askNext();
       }
       if (text === "/url") {
-        console.log(curState.url || `https://gemini.google.com/u/${opts.account}/app (new)`);
+        console.log(getSavedUrl(curState, opts.account) || `https://gemini.google.com/u/${opts.account}/app (new)`);
         return askNext();
       }
 
       try {
         opts.prompt = text;
-        opts.forceNew = !curState.url;
+        opts.forceNew = !getSavedUrl(curState, opts.account);
         await executePrompt(opts, curState, rl);
       } catch (e) {
         console.error("[gdev error]", e instanceof Error ? e.message : String(e));
