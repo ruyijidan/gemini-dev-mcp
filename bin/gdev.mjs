@@ -266,6 +266,14 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
   if (!requestedMode || requestedMode.toLowerCase() === "keep") return { mode: "keep", thinking: "" };
   const wantAuto = /^(auto|自动)$/i.test(requestedMode);
 
+  async function realClickPoint(pt) {
+    if (!pt) return false;
+    await page.mouse.move(pt.x, pt.y);
+    await page.waitForTimeout(100);
+    await page.mouse.click(pt.x, pt.y);
+    return true;
+  }
+
   async function findModeButton() {
     return await page.evaluate(() => {
       const names = ["自动", "Auto", "Neon", "Carbon", "Helium", "Fast", "Thinking", "Pro"];
@@ -274,34 +282,24 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
           /打开模式选择器|mode selector|model selector/i.test(b.getAttribute("aria-label") || "") &&
           b.getBoundingClientRect().width > 0
       );
-      if (byAria) {
-        const txt = (byAria.innerText || "").replace(/\s+/g, " ").trim();
-        const hit = names.find((n) => txt === n || txt.startsWith(n + " ")) || txt;
-        return { text: txt, matched: hit, aria: byAria.getAttribute("aria-label") || "" };
-      }
-      for (const b of document.querySelectorAll("button")) {
-        if (b.getBoundingClientRect().width <= 0) continue;
-        const txt = (b.innerText || "").replace(/\s+/g, " ").trim();
-        const hit = names.find((n) => txt === n || txt.startsWith(n + " "));
-        if (hit) return { text: txt, matched: hit, aria: b.getAttribute("aria-label") || "" };
-      }
-      return null;
-    });
-  }
-
-  async function openModeMenu() {
-    return await page.evaluate(() => {
-      const names = ["自动", "Auto", "Neon", "Carbon", "Helium", "Fast", "Thinking", "Pro"];
-      const btns = [...document.querySelectorAll("button")].filter((b) => b.getBoundingClientRect().width > 0);
       const target =
-        btns.find((b) => /打开模式选择器|mode selector|model selector/i.test(b.getAttribute("aria-label") || "")) ||
-        btns.find((b) => {
+        byAria ||
+        [...document.querySelectorAll("button")].find((b) => {
+          if (b.getBoundingClientRect().width <= 0) return false;
           const txt = (b.innerText || "").replace(/\s+/g, " ").trim();
           return names.some((n) => txt === n || txt.startsWith(n + " "));
         });
-      if (!target) return false;
-      target.click();
-      return true;
+      if (!target) return null;
+      const txt = (target.innerText || "").replace(/\s+/g, " ").trim();
+      const hit = names.find((n) => txt === n || txt.startsWith(n + " ")) || txt;
+      const r = target.getBoundingClientRect();
+      return {
+        text: txt,
+        matched: hit,
+        aria: target.getAttribute("aria-label") || "",
+        x: r.x + r.width / 2,
+        y: r.y + r.height / 2,
+      };
     });
   }
 
@@ -315,54 +313,57 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
 
   if (!alreadyMatches) {
     try {
-      if (await openModeMenu()) {
-        await page.waitForTimeout(550);
-        const switched = await page.evaluate(
-          ({ target, isAuto }) => {
-            const items = [
-              ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'),
-            ].filter((el) => el.getBoundingClientRect().width > 0);
-            const hit = items.find((el) => {
-              const t = (el.innerText || "").replace(/\s+/g, " ").trim();
-              if (isAuto) return /^(自动|Auto)\b/i.test(t) || t.includes("自动 根据需求");
-              return new RegExp("\\b" + target + "\\b", "i").test(t) || t.toLowerCase().includes(target.toLowerCase());
-            });
-            if (hit) {
-              hit.click();
-              return (hit.innerText || "").replace(/\s+/g, " ").trim();
-            }
-            return null;
-          },
-          { target: requestedMode, isAuto: wantAuto }
-        );
-        if (switched) {
-          activeMode = switched;
-          await page.waitForTimeout(700);
-        } else {
-          await page.keyboard.press("Escape");
-        }
+      await realClickPoint(currentBtn);
+      await page.waitForTimeout(550);
+      const menuTarget = await page.evaluate(
+        ({ target, isAuto }) => {
+          const items = [
+            ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item'),
+          ].filter((el) => el.getBoundingClientRect().width > 0);
+          const hit = items.find((el) => {
+            const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+            if (isAuto) return /^(自动|Auto)\b/i.test(t) || t.includes("自动 根据需求");
+            return new RegExp("\\b" + target + "\\b", "i").test(t) || t.toLowerCase().includes(target.toLowerCase());
+          });
+          if (!hit) return null;
+          const r = hit.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: (hit.innerText || "").replace(/\s+/g, " ").trim() };
+        },
+        { target: requestedMode, isAuto: wantAuto }
+      );
+      if (menuTarget) {
+        await realClickPoint(menuTarget);
+        activeMode = menuTarget.text;
+        await page.waitForTimeout(700);
+      } else {
+        await page.keyboard.press("Escape");
       }
     } catch {}
   }
 
   let activeThinking = "";
   if (requestedThinking && !wantAuto) {
-    try {
-      if (await openModeMenu()) {
+    const levelLabelMap = { low: /低|Low/i, medium: /中|Medium/i, high: /高|High/i };
+    currentBtn = await findModeButton();
+    const alreadyLevel = currentBtn && levelLabelMap[requestedThinking]?.test(currentBtn.aria || currentBtn.text);
+    if (currentBtn && !alreadyLevel) {
+      try {
+        await realClickPoint(currentBtn);
         await page.waitForTimeout(550);
-        const openedSub = await page.evaluate(() => {
+        const thinkPt = await page.evaluate(() => {
           const items = [
-            ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button'),
+            ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item'),
           ].filter((e) => e.getBoundingClientRect().width > 0);
           const el = items.find((e) => /思考等级|Thinking level|Thinking effort/i.test(e.innerText || ""));
-          if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return false;
-          el.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
-          el.click();
-          return true;
+          if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return null;
+          const r = el.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
         });
-        if (openedSub) {
+        if (thinkPt) {
+          // Hover opens the submenu; avoid clicking the submenu trigger so it doesn't close
+          await page.mouse.move(thinkPt.x, thinkPt.y);
           await page.waitForTimeout(550);
-          const pickedThink = await page.evaluate((level) => {
+          const levelPt = await page.evaluate((level) => {
             const patterns = {
               low: /(^|\s)(低|Low)(\s|$)|快速、高效/i,
               medium: /(^|\s)(中|Medium)(\s|$)|深度适中/i,
@@ -371,17 +372,16 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
             const re = patterns[level];
             if (!re) return null;
             const items = [
-              ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'),
+              ...document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item'),
             ].filter((el) => el.getBoundingClientRect().width > 0);
             const hit = items.find((el) => re.test((el.innerText || "").replace(/\s+/g, " ").trim()));
-            if (hit) {
-              hit.click();
-              return (hit.innerText || "").replace(/\s+/g, " ").trim();
-            }
-            return null;
+            if (!hit) return null;
+            const r = hit.getBoundingClientRect();
+            return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: (hit.innerText || "").replace(/\s+/g, " ").trim() };
           }, requestedThinking);
-          if (pickedThink) {
-            activeThinking = pickedThink;
+          if (levelPt) {
+            await realClickPoint(levelPt);
+            activeThinking = levelPt.text;
             await page.waitForTimeout(500);
           } else {
             await page.keyboard.press("Escape");
@@ -389,9 +389,9 @@ async function ensureGeminiMode(page, requestedMode, requestedThinking) {
         } else {
           await page.keyboard.press("Escape");
         }
+      } catch {
+        try { await page.keyboard.press("Escape"); } catch {}
       }
-    } catch {
-      try { await page.keyboard.press("Escape"); } catch {}
     }
   }
 
@@ -419,15 +419,20 @@ async function pollForReply(page, initialState, approveMode, timeoutSec, initial
       await page.click(`loc=role:button[name="${safeText}"] >> nth=-1`);
       return true;
     } catch {
-      return await page.evaluate((t) => {
+      const pt = await page.evaluate((t) => {
         const matches = [...document.querySelectorAll("button")].filter(
-          (el) => !el.disabled && el.textContent.replace(/\s+/g, " ").trim() === t
+          (el) => !el.disabled && el.getBoundingClientRect().width > 0 && el.textContent.replace(/\s+/g, " ").trim() === t
         );
         const btn = matches[matches.length - 1];
-        if (!btn) return false;
-        btn.click();
-        return true;
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
       }, targetText);
+      if (!pt) return false;
+      await page.mouse.move(pt.x, pt.y);
+      await page.waitForTimeout(80);
+      await page.mouse.click(pt.x, pt.y);
+      return true;
     }
   }
 
@@ -619,8 +624,20 @@ async function clearTextbox() {
   await page.waitForTimeout(120);
 }
 
-// Clear any stale draft text in the textbox before typing
-await page.click('[role="textbox"]');
+// Clear any stale draft text in the textbox before typing (using real mouse click for BotGuard attestation)
+const tbPt = await page.evaluate(() => {
+  const tb = document.querySelector('[role="textbox"]');
+  if (!tb) return null;
+  const r = tb.getBoundingClientRect();
+  return { x: r.x + Math.min(60, r.width / 2), y: r.y + r.height / 2 };
+});
+if (tbPt) {
+  await page.mouse.move(tbPt.x, tbPt.y);
+  await page.waitForTimeout(80);
+  await page.mouse.click(tbPt.x, tbPt.y);
+} else {
+  await page.click('[role="textbox"]');
+}
 await page.waitForTimeout(150);
 const hadDraft = await page.evaluate(() => {
   const tb = document.querySelector('[role="textbox"]');
@@ -630,16 +647,21 @@ if (hadDraft) await clearTextbox();
 
 let mentionAttached = false;
 if (CFG.server) {
-  await page.keyboard.type("@" + CFG.server, { delay: 20 });
+  await page.keyboard.type("@" + CFG.server, { delay: 25 });
   try {
     await page.waitForSelector("css=.at-mentions-v2-item", { timeout: 4500 });
     await page.waitForTimeout(550);
-    const matchIdx = await page.evaluate((srv) => {
-      const items = [...document.querySelectorAll(".at-mentions-v2-item")];
-      return items.findIndex((el) => el.textContent && el.textContent.toLowerCase().includes(srv.toLowerCase()));
+    const chipPt = await page.evaluate((srv) => {
+      const items = [...document.querySelectorAll(".at-mentions-v2-item")].filter((el) => el.getBoundingClientRect().width > 0);
+      const hit = items.find((el) => el.textContent && el.textContent.toLowerCase().includes(srv.toLowerCase()));
+      if (!hit) return null;
+      const r = hit.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     }, CFG.server);
-    if (matchIdx >= 0) {
-      await page.click("css=.at-mentions-v2-item >> nth=" + matchIdx);
+    if (chipPt) {
+      await page.mouse.move(chipPt.x, chipPt.y);
+      await page.waitForTimeout(80);
+      await page.mouse.click(chipPt.x, chipPt.y);
       await page.waitForTimeout(350);
       mentionAttached = await page.evaluate(() => !!document.querySelector('[data-at-mention-chip="true"]'));
     } else {
@@ -662,16 +684,24 @@ const finalInsert =
 await page.keyboard.insertText(finalInsert);
 await page.waitForTimeout(350);
 
-const sentViaBtn = await page.evaluate(() => {
+// Submit via trusted keyboard Enter (avoids synthetic el.click() failing BotGuard waa-pa attestation)
+await page.keyboard.press("Enter");
+await page.waitForTimeout(400);
+const stillHasSend = await page.evaluate(() => {
+  const tb = document.querySelector('[role="textbox"]');
+  if (!tb || tb.innerText.trim().length === 0) return null;
   const btns = [...document.querySelectorAll('button[aria-label*="发送"], button[aria-label*="Send"]')].filter(
     (b) => b.getBoundingClientRect().width > 0 && !b.disabled
   );
-  const btn = btns[btns.length - 1];
-  if (btn) { btn.click(); return true; }
-  return false;
+  const b = btns[btns.length - 1];
+  if (!b) return null;
+  const r = b.getBoundingClientRect();
+  return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
 });
-if (!sentViaBtn) {
-  await page.keyboard.press("Enter");
+if (stillHasSend) {
+  await page.mouse.move(stillHasSend.x, stillHasSend.y);
+  await page.waitForTimeout(80);
+  await page.mouse.click(stillHasSend.x, stillHasSend.y);
 }
 
 const out = await pollForReply(page, initialState, CFG.approveMode, CFG.timeoutSec, [], "");
@@ -926,11 +956,8 @@ async function main() {
         opts.mode = parsed.mode;
         opts.thinking = parsed.thinking;
         console.log(`Model: ${opts.mode}, thinking: ${opts.thinking || "default"}`);
-        if (opts.account === "1" && opts.mode.toLowerCase() === "neon") {
-          console.log("Tip: Ultra (/u/1) 账号上 Neon 档位常被 Google 服务端直接拒答，建议改用 '/model carbon medium' 或 '/model carbon high'。");
-        }
         if (parsed.thinkingOnly && opts.mode === "auto") {
-          console.log("Note: 'auto' mode hides manual thinking level in Gemini UI; e.g. use '/model carbon medium' or '/model carbon high'.");
+          console.log("Note: 'auto' mode hides manual thinking level in Gemini UI; e.g. use '/model neon high' or '/model carbon high'.");
         }
         return askNext();
       }
