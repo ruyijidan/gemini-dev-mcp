@@ -7,7 +7,7 @@
 ## 1. 整体架构
 
 ```text
-终端 gdev CLI ──(可选，通过 ego-browser 驱动)──▶ gemini.google.com / ChatGPT / claude.ai
+终端 gdev CLI / 飞书 ──(优先原生 Gemini.app AX，回退 ego-browser)──▶ Gemini.app / gemini.google.com
                                                        │  HTTPS + OAuth 2.1 (PKCE + 隐蔽随机路径前缀)
                                                        ▼
                                        Tailscale Funnel (https://<host>.<tailnet>.ts.net) 或 Cloudflare Tunnel
@@ -167,20 +167,23 @@ systemctl is-active gemini-dev-mcp.service
   - **查看渲染图/截图**：`@DevBox 用 read_image 查看 /tmp/result.png`
   - **操作已登录网页（开启 `ego_browser` 时）**：`@DevBox 先调 ego_browser(action="skill") 读指南，再打开目标文档提取正文`
 
-### 4.2 在终端中用 `gdev`（类 CLI Agent 交互体验）
+### 4.2 在终端中用 `gdev`（支持原生 `Gemini.app` 与 `ego-browser` 双后端）
 
-如果本机（或服务器经 SSH 桥接）已可用 `ego-browser` 并登录 `gemini.google.com`，可以直接安装 `gdev`：
+`gdev` 默认 `--backend auto`：**优先调用原生 macOS `Gemini.app` 辅助功能驱动（`gdev-ax`，零浏览器、零 CDP 风控、零额外 token）**，不可用时自动回退到 `ego-browser`；默认 `GDEV_MODE=keep` 保留当前对话已选的模型与思考等级，不会覆盖回「自动」。
 
 ```bash
 # 服务器本机安装（自动读取仓库 .env 中的 MCP_SERVER_NAME）
 ln -sf /opt/gemini-dev-mcp/bin/gdev.mjs /usr/local/bin/gdev
 
-# 独立终端机器安装（如个人笔记本）
+# 独立终端机器安装（如个人 Mac）
 install -m 755 bin/gdev.mjs ~/.local/bin/gdev
+swiftc -O bin/gdev-ax.swift -o ~/.local/bin/gdev-ax && chmod 755 ~/.local/bin/gdev-ax
 mkdir -p ~/.config/gdev
 cat > ~/.config/gdev/config.env <<'EOF'
+GDEV_BACKEND=auto
 GDEV_SERVER=DevBox
-GDEV_ACCOUNT=1
+GDEV_MODE=keep
+GDEV_YOLO=1
 EOF
 chmod 600 ~/.config/gdev/config.env
 ```
@@ -188,21 +191,15 @@ chmod 600 ~/.config/gdev/config.env
 常用命令：
 
 ```bash
-# 交互式多轮会话（默认复用当前账号最近会话，支持 /model /new /u0 /u1 /server /yolo /url /quit）
-gdev
-
-# 单次执行并自动放行工具确认（默认复用当前账号最近会话，兼容「允许一次」与「允许」卡片）
-gdev -y "检查当前工作区项目和 git 分支状态"
-
-# 继续在同一对话切高思考模型做深度推理（支持 --model / --thinking，或在 REPL 中用 /model carbon high）
-gdev --no-mention --model Carbon --thinking high "把刚发现的改动做深度评审并给出重构方案"
-
-# 强制新开对话或临时切换账号槽位 / 服务器名
-gdev -n --u0 -s DevBox -y "运行项目单元测试"
-
-# 清理后台浏览器任务空间
-gdev --close
+gdev                                        # 交互式多轮会话（接管当前原生 Gemini.app 对话）
+gdev sessions                               # 实时列出 Gemini.app 侧边栏所有会话
+gdev resume 1                               # 按编号或标题切换会话并进入交互模式（同 codex/agy resume）
+gdev -n --model carbon --thinking high -y "检查当前工作区项目和 git 分支状态"
+gdev -n --model neon --thinking high -y "对刚才的改动做深度评审"
+gdev --backend ego --open <web-url>         # 显式通过 ego-browser 接管指定网页对话
 ```
+
+> 远程 Linux 服务器经 SSH 复用 Mac 原生 `Gemini.app`（`GdevAX.app` LaunchAgent + `0600` Unix Socket）的完整搭建步骤见 **[docs/GDEV_NATIVE_APP.md](GDEV_NATIVE_APP.md)**。
 
 ---
 
@@ -240,7 +237,7 @@ npm run makelink                          # 输出公网/本机接入链接及�
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| 发 `@DevBox` 后 Gemini 回复「我只是一个语言模型」或当纯文本回复 | 1）检查 Gemini 顶部/输入框旁的模式是否为 **「自动 / Auto」**（实测手动选择 `Neon`、`Carbon` 等实验模式不会触发自定义 MCP）；2）确认是从 `@` 下拉列表点选应用胶囊而非纯文本；3）确认当前 Google 账号槽位（`/u/0/` vs `/u/1/`）已绑定此 MCP。 |
+| 发 `@DevBox` 后 Gemini 回复「我只是一个语言模型」或当纯文本回复 | 1）若通过 `ego-browser` CDP 自动化调用，Google 会在 `Neon + MCP` 上触发风控秒拒，建议改用原生 `Gemini.app` 后端（`gdev-ax`）或 `Auto`/`Carbon` 模式；2）检查出口 IP 是否误走了不支持 Gemini 的地区（如香港透明代理）；3）首轮点选 `@DevBox` 胶囊后，同对话后续追问无需重复加 `@`。 |
 | 端口冲突启动失败 | 修改 `.env` 中 `PORT`（如 `8789`），同步更新 `tailscale funnel --bg <PORT>` 并重启服务。 |
 | 改了 `MCP_SERVER_NAME` 但 Gemini 名称未变 | Gemini 会在绑定时缓存标识名；在 Gemini 详情页移除旧连接后用同一链接重新关联即可刷新名称，并顺手 `grants revoke` 清理旧授权。 |
 | 长期未用提示授权失效 | 后台续期规则为连续闲置 30 天或最长 90 天到期；重新走一次 OAuth 授权并用 `approve-code` 确认即可。 |

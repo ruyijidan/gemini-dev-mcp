@@ -1,6 +1,6 @@
 # gemini-dev-mcp
 
-将 `gemini.google.com`（以及支持远程 MCP 的 ChatGPT、claude.ai 与本地 CLI 客户端）安全连接到远程 Linux/macOS 开发机的自托管 MCP 服务（StreamableHTTP + OAuth 2.1 + 工作站扩展工具 + 运行时安全门禁），并附带终端 CLI 工具 **`gdev`**，让你在服务器或本机终端里像 CLI Agent 一样直接使用网页版 Gemini 会员额度。
+将 `gemini.google.com` 与原生 macOS `Gemini.app`（以及支持远程 MCP 的 ChatGPT、claude.ai 与本地 CLI 客户端）安全连接到远程 Linux/macOS 开发机的自托管 MCP 服务（StreamableHTTP + OAuth 2.1 + 工作站扩展工具 + 运行时安全门禁），并附带终端 CLI **`gdev`** 与 macOS 原生辅助功能驱动 **`gdev-ax`**，让你在终端或飞书里零额外 token 直接使用 Gemini Pro/Ultra 会员额度。
 
 > 本项目基于开源项目 [iazrael/airlock-mcp](https://github.com/iazrael/airlock-mcp) 二次开发与增强，保留其 OAuth 2.1、隐蔽路径前缀、部署者验证、流式脱敏与审计日志底座，新增可选 `shell_exec`、`read_image`、`ego_browser`、自定义显示名（`MCP_SERVER_NAME`）、Tailscale Funnel 零域名 HTTPS 部署方案以及终端交互工具 `gdev`，内置 77 条 Vitest 自动化测试。
 
@@ -90,44 +90,43 @@ npm run makelink
 
 打开 `https://gemini.google.com/apps` → **自定义（创建自定义应用）** → 填入 `https://<domain>/<MCP_PATH_SECRET>/mcp` → 按引导完成 OAuth 授权（在服务器执行 `npm run airlock -- approve-code` 获取一次性验证码）→ 即可在对话中输入 `@DevBox`（从下拉列表点选）直接操作服务器。
 
-> **提示**：在 `gemini.google.com` 中 `自动`、`Neon` 等模式均可正常调用自定义 MCP；若某一账号下特定档位临时触发限流或返回兜底拒答，可用 `/model auto` 或切换账号槽位（`/u0` / `/u1`）继续。
+> **提示**：在原生 `Gemini.app` 或人工打开的浏览器页面中，`自动`、`Neon`、`Carbon`（含低/中/高思考等级）均可正常调用自定义 MCP；首轮挂载 `@DevBox` 后，同对话后续追问无需重复输入 `@`。若走 `ego-browser` CDP 自动化，`Neon + MCP` 可能触发风控拦截，推荐直接使用下方的原生 `Gemini.app`（`gdev-ax`）后端。
 
-## 终端交互 CLI（`gdev`）
+## 终端交互 CLI（`gdev`）与原生 `Gemini.app` 驱动（`gdev-ax`）
 
-仓库内置了 [`bin/gdev.mjs`](bin/gdev.mjs)，配合已登录 `gemini.google.com` 的 `ego-browser`（本机或经 SSH 桥接），可在终端里以 **交互式 REPL** 或 **单次命令** 直接调用网页版 Gemini + `@<MCP_SERVER_NAME>`：
+仓库内置 [`bin/gdev.mjs`](bin/gdev.mjs) 与纯本地 macOS 辅助功能驱动 [`bin/gdev-ax.swift`](bin/gdev-ax.swift)，支持 **双后端自动切换（`--backend auto | app | ego`）**：
+
+- **原生 `Gemini.app` 后端（默认优先，推荐）**：通过 macOS `AXUIElement` 后台静默操作 `/Applications/Gemini.app`——**不启动浏览器、不抢焦点、无 CDP 风控（`Neon 高` / `Carbon 高` + MCP 直通）、零额外大模型 token 消耗**，并直接提取完整未截断原始 Markdown 回复；支持编译为 `GdevAX.app` LaunchAgent（仅监听用户私有 `0600` Unix Socket `~/.cache/gdev/ax.sock`）供远程 Linux 服务器和飞书安全调用。
+- **`ego-browser` 后端（自动回退 / `--backend ego`）**：当本机无原生 `Gemini.app` 权限或显式接管 `https://gemini.google.com/...` 网页链接时自动启用。
 
 ```bash
-# 安装到 PATH（或直接执行 npm link）
+# 1. 安装 gdev（Linux / macOS）
 ln -sf "$(pwd)/bin/gdev.mjs" /usr/local/bin/gdev
 
-# 若在另一台终端机器独立安装，可写入 ~/.config/gdev/config.env：
-# GDEV_SERVER=DevBox
-# GDEV_ACCOUNT=1
+# 2. macOS 可选编译原生 Gemini.app 驱动（推荐，需在「系统设置 → 隐私与安全性 → 辅助功能」授权终端或 GdevAX.app）
+swiftc -O bin/gdev-ax.swift -o ~/.local/bin/gdev-ax && chmod 755 ~/.local/bin/gdev-ax
 
-# 1. 启动交互式 REPL（默认复用当前账号最近一条会话，支持 /model、/new、/u0、/u1、/server、/yolo、/url、/quit）
-gdev
+# 3. 像 codex / agy 一样使用 gdev（默认 mode=keep 原样保留对话思考模式，不会改回「自动」）
+gdev                                        # 进入交互式 REPL（自动接管原生 Gemini.app 当前会话）
+gdev sessions                               # 实时列出原生 Gemini.app 侧边栏所有对话（同 gdev resume --list）
+gdev resume                                 # 恢复当前/最近对话并进入交互模式
+gdev resume 1                               # 按侧边栏编号切换对话（或传标题关键词：gdev resume "工作区检查"）
+gdev -n --model carbon --thinking high -y "检查当前工作区 git 状态与 GPU 占用"
+gdev -n --model neon --thinking high -y "用 DevBox 的 list_projects 列出所有项目"
 
-# 交互模式内支持直接用 /model 切换模型与思考等级：
-#   /model auto               自动模式（调用 @MCP 工具必需）
-#   /model carbon high        切到 Carbon + 高思考等级（低: low / 中: medium / 高: high）
-#   /model neon medium        切到 Neon + 中思考等级
-#   /model high               仅改思考等级
-
-# 2. 单次命令行执行（支持 --model 与 --thinking；-y 自动放行工具确认）
-gdev -y "列出当前工作区项目，并检查 GPU 与磁盘使用情况"
-gdev --no-mention --model Carbon --thinking high "结合上文代码做深度架构评审"
-
-# 3. 接着继续多轮追问（默认复用同一会话；纯文本追问可加 --no-mention）
-gdev -y "针对刚才的输出给出排查建议"
-
-# 4. 强制新开一条独立对话（-n / --new）或切换不同 Google 账号槽位（如 /u/0/ 与 /u/1/）
-gdev -n --u0 -y "用账号 0 检查主分支最新提交"
-
-# 5. 关闭后台浏览器任务空间
-gdev --close
+# 交互模式内建命令：
+#   /sessions                 实时查看会话列表
+#   /resume [编号|标题|链接]   切换/恢复指定对话（同 /open）
+#   /new                      新开一条对话
+#   /model carbon high        切换模型与思考等级（auto / helium / neon / carbon + low/medium/high / keep）
+#   /backend app | ego        在原生 Gemini.app 与 ego-browser 间实时切换
+#   /server <名称|off>         开关 MCP 服务名提示
+#   /yolo                     开关工具调用自动确认
+#   /url                      查看当前对话状态/链接
+#   /quit                     退出交互模式
 ```
 
-`gdev` 会按账号槽位分别记住最近一次会话 URL（默认复用，不会刷屏侧边栏历史记录），自动处理 `@<server>` 胶囊选中、自动切回支持 MCP 的「自动 / Auto」模式，并兼容 `允许一次 / 始终允许 / 不允许` 与 `允许 / 拒绝` 两种工具确认卡片。
+完整配置（含 **`GdevAX.app` LaunchAgent 打包、SSH 受限白名单转发与飞书接入**）见 **[原生 macOS `Gemini.app` 无浏览器驱动手册](docs/GDEV_NATIVE_APP.md)**。
 
 ## 日常管理命令
 
@@ -141,5 +140,6 @@ npm run airlock -- audit                # 查看最近审计记录
 
 ## 更多文档
 
-- **[服务器部署、多账号接入、终端 `gdev` 与运维手册](docs/SERVER_USAGE.md)**
+- **[原生 macOS `Gemini.app` 无浏览器驱动（`gdev-ax` / `GdevAX.app`）与 `gdev` 手册](docs/GDEV_NATIVE_APP.md)**
+- **[服务器部署、多账号接入与运维手册](docs/SERVER_USAGE.md)**
 - **[系统架构、OAuth 2.1 与安全机制详解](docs/README.md)**

@@ -5,3 +5,5 @@
 - [设计/MCP授权分级与撤销.md](设计/MCP授权分级与撤销.md) — 区分临时连接与后台续期、逐条撤销授权与本机管理审计设计
 - [需求/Agent工具使用.md](需求/Agent工具使用.md) — 工作树定位、编辑预览、项目检查与定向测试、任务日志、受控 Git、PR 编辑和安全删除的用法
 - [SERVER_USAGE.md](SERVER_USAGE.md) — Linux 服务器部署、Tailscale Funnel、Gemini 多账号接入与日常运维手册
+
+- **[原生 macOS `Gemini.app` 无浏览器驱动（`gdev-ax` / `GdevAX.app`）与 `gdev` 手册](GDEV_NATIVE_APP.md)**
