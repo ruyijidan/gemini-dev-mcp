@@ -210,3 +210,4 @@ GDEV_ACCOUNT=1        # ego 后端默认账号槽位（/u/0 或 /u/1）
 - 搭配 [`agent-feishu-bridge`](https://github.com/ruyijidan/agent-feishu-bridge) 的 `relays/gdev/relay.mjs` 与 `native-replies.json` 使用时：
   - 不论从飞书专属群还是在 Mac `Gemini.app` / 终端 `gdev` 发起对话，回复完成后都会自动同步卡片通知到飞书专属群；
   - 执行期间通过读取本地 `data/audit.log` 实时刷新 MCP 工具调用进度（零额外 token）。
+- 开启 [`agent-feishu-bridge`](https://github.com/ruyijidan/agent-feishu-bridge) 的 **Gemini 多任务话题群模式（`/topic gemini` + `threadPrefix`）** 后，1 个飞书原生话题 = 1 条 `Gemini.app` 对话，支持连续开多个话题并发执行，且网页端多开的新任务在完成或需要工具授权时会自动在群内新建独立话题并绑定。
