@@ -264,6 +264,12 @@ func isPermissionButton(_ el: AXUIElement, inModal: Bool) -> Bool {
         strAttr(el, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines),
         strAttr(el, kAXHelpAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
     ].filter { !$0.isEmpty }
+    // Never treat the collapsible question header ("要允许 Gemini 使用…吗？") as an actionable button
+    for label in labels {
+        for hdr in permissionTextKeywords where label.contains(hdr) {
+            return false
+        }
+    }
     for label in labels {
         for kw in permissionButtonKeywords {
             if label == kw { return true }
@@ -551,8 +557,8 @@ func scanPermissions(in el: AXUIElement, inModal: Bool, depth: Int, maxDepth: In
             matches.append(PermMatch(element: el, info: info, label: lbl))
         }
     }
-    if checkTexts && (role == "AXStaticText" || role == "AXTextArea" || role == "AXHeading") {
-        let combined = "\(strAttr(el, kAXValueAttribute)) \(strAttr(el, kAXDescriptionAttribute))"
+    if checkTexts && (role == "AXStaticText" || role == "AXTextArea" || role == "AXHeading" || role == "AXButton") {
+        let combined = "\(strAttr(el, kAXValueAttribute)) \(strAttr(el, kAXDescriptionAttribute)) \(strAttr(el, kAXTitleAttribute))"
         for kw in permissionTextKeywords where combined.contains(kw) {
             let snippet = String(combined.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
             if !texts.contains(snippet) { texts.append(snippet) }
@@ -592,10 +598,10 @@ func parseChatRow(_ row: AXUIElement, rowIndex: Int) -> (isUser: Bool, userText:
                 hasCopy = true
             }
         }
-        if role == "AXGroup" && !desc.isEmpty && !isDisclaimer(desc) && desc.count > fullDesc.count {
+        if (role == "AXGroup" || role == "AXStaticText") && !desc.isEmpty && !isDisclaimer(desc) && desc.count > fullDesc.count {
             fullDesc = desc
         }
-        if role == "AXTextArea" {
+        if role == "AXTextArea" || role == "AXStaticText" {
             let v = strAttr(el, kAXValueAttribute)
                 .replacingOccurrences(of: "\u{fffc}", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -734,7 +740,11 @@ func inspectChatWindow(_ win: AXUIElement) -> ChatSnapshot {
             snap.lastUserText = parsed.userText
         } else if let a = parsed.assistant {
             snap.assistantCount += 1
-            lastAssistant = a
+            if !a.text.isEmpty || lastAssistant == nil {
+                lastAssistant = a
+            } else if a.hasCopy, let prev = lastAssistant {
+                lastAssistant = AssistantRow(rowIndex: prev.rowIndex, hasCopy: true, text: prev.text)
+            }
         }
     }
     if let la = lastAssistant {
@@ -756,7 +766,7 @@ func inspectChatWindow(_ win: AXUIElement) -> ChatSnapshot {
     }
     snap.permissionMatches = permMatches
     snap.permissionTexts = permTexts
-    snap.hasPermissionPrompt = (snap.sheetsCount > 0 || !permMatches.isEmpty || !permTexts.isEmpty)
+    snap.hasPermissionPrompt = (snap.sheetsCount > 0 || !permMatches.isEmpty)
     return snap
 }
 
@@ -1050,16 +1060,35 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
         if opts.dryRun {
             return (["ok": true, "dry_run": true, "button": buttonInfo(btn)], 0)
         }
-        let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-        usleep(700_000)
-        let after = inspectChatWindow(win)
-        return ([
-            "ok": err == .success,
-            "ax_error": Int(err.rawValue),
+        var lastErr: AXError = .success
+        var after = inspectChatWindow(win)
+        for attempt in 0..<2 {
+            // Soft AXRaise (does not steal keyboard focus) so background Gemini.app accepts the New Chat press
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+            usleep(180_000)
+            let pressBtn = (attempt == 0 ? btn : findButtonInSubtree(win, maxDepth: 8) { _, combined in
+                combined.contains("发起新对话") || combined.lowercased().contains("new chat")
+            }) ?? btn
+            lastErr = AXUIElementPerformAction(pressBtn, kAXPressAction as CFString)
+            for _ in 0..<6 {
+                usleep(280_000)
+                after = inspectChatWindow(win)
+                if after.totalChatRows == 0 { break }
+            }
+            if after.totalChatRows == 0 { break }
+        }
+        let cleared = after.totalChatRows == 0
+        var out: [String: Any] = [
+            "ok": lastErr == .success && cleared,
+            "ax_error": Int(lastErr.rawValue),
             "window_title": after.windowTitle,
             "total_chat_rows": after.totalChatRows,
             "model_desc": after.modelDesc
-        ], err == .success ? 0 : 4)
+        ]
+        if !cleared {
+            out["error"] = "new_chat_not_cleared"
+        }
+        return (out, (lastErr == .success && cleared) ? 0 : 4)
 
     case "inspect":
         let snap = inspectChatWindow(win)
