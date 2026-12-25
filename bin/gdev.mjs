@@ -976,7 +976,7 @@ async function askConfirmInteractive(rl, pending) {
 }
 
 async function executePromptApp(opts, rl) {
-  const approveMode = opts.alwaysAllow ? "always" : opts.yolo ? "once" : "none";
+  const approveMode = opts.alwaysAllow || opts.yolo ? "always" : "none";
 
   if (opts.forceNew) {
     const nc = runAx(["new-chat"]);
@@ -1185,7 +1185,7 @@ async function executePrompt(opts, state, rl) {
   const savedUrl = getSavedUrl(state, opts.account);
   const isNewChat = opts.forceNew || !savedUrl;
   const targetUrl = !isNewChat ? savedUrl : `https://gemini.google.com/u/${opts.account}/app`;
-  const approveMode = opts.alwaysAllow ? "always" : opts.yolo ? "once" : "none";
+  const approveMode = opts.alwaysAllow || opts.yolo ? "always" : "none";
   const attachMention = !opts.noMention && Boolean(opts.server);
 
   const modelTag = opts.thinking && opts.mode !== "auto" ? `${opts.mode}/${opts.thinking}` : opts.mode;
