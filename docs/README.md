@@ -7,3 +7,4 @@
 - [SERVER_USAGE.md](SERVER_USAGE.md) — Linux 服务器部署、Tailscale Funnel、Gemini 多账号接入与日常运维手册
 
 - **[原生 macOS `Gemini.app` 无浏览器驱动（`gdev-ax` / `GdevAX.app`）与 `gdev` 手册](GDEV_NATIVE_APP.md)**
+- **[Clash Verge / mihomo 自动测速切节点守护脚本（`extras/clash-watchdog`）](../extras/clash-watchdog/README.md)**

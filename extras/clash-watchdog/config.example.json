@@ -1,0 +1,12 @@
+{
+  "group": "节点选择",
+  "nodes": [],
+  "node_regex": "(?i)(united\\s*states|美国|\\bUS\\b)",
+  "max_delay_ms": 1200,
+  "probe_timeout_ms": 3500,
+  "stay_in_pool": true,
+  "test_url": "https://www.gstatic.com/generate_204",
+  "secret": "set-your-secret",
+  "api_url": "",
+  "socket": ""
+}

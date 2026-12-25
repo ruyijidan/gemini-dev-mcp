@@ -143,3 +143,4 @@ npm run airlock -- audit                # 查看最近审计记录
 - **[原生 macOS `Gemini.app` 无浏览器驱动（`gdev-ax` / `GdevAX.app`）与 `gdev` 手册](docs/GDEV_NATIVE_APP.md)**
 - **[服务器部署、多账号接入与运维手册](docs/SERVER_USAGE.md)**
 - **[系统架构、OAuth 2.1 与安全机制详解](docs/README.md)**
+- **[Clash Verge / mihomo 自动测速切节点守护脚本](extras/clash-watchdog/README.md)**（macOS / Linux 防节点断连与高频跳 IP 配套工具）
