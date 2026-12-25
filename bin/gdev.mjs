@@ -44,11 +44,18 @@ function probeAppBackend() {
   return null;
 }
 
-function formatAppSidebar(sb) {
+function formatAppSidebar(sb, { mcpOnly = false } = {}) {
   if (!sb || !sb.ok) return `Failed to read Gemini.app sidebar: ${sb?.error || "unknown"}`;
-  const items = sb.items || [];
-  if (!items.length) return `Gemini.app (active: ${sb.active_window_title || "unknown"}) — no sidebar conversations found.`;
-  const lines = [`Gemini.app sessions (active: ${sb.active_window_title || "unknown"}):`];
+  const allItems = sb.items || [];
+  const items = mcpOnly
+    ? allItems.filter((it) => /^(?:🔧|\[36\]|\[MCP\])/i.test(String(it.title || "").trim()))
+    : allItems;
+  if (!items.length) {
+    return mcpOnly
+      ? "Gemini.app — no 🔧/MCP sessions found (run `gdev sessions` to list all)."
+      : `Gemini.app (active: ${sb.active_window_title || "unknown"}) — no sidebar conversations found.`;
+  }
+  const lines = [`Gemini.app ${mcpOnly ? "MCP " : ""}sessions (active: ${sb.active_window_title || "unknown"}):`];
   for (const it of items) {
     const cur = sb.active_window_title && sb.active_window_title.includes(it.title) ? " [active]" : "";
     const st = it.status && it.status !== "idle" ? ` (${it.status})` : "";
@@ -86,6 +93,7 @@ function loadDefaults() {
     mode: process.env.GDEV_MODE ?? userCfg.GDEV_MODE ?? "keep",
     thinking: process.env.GDEV_THINKING ?? userCfg.GDEV_THINKING ?? "",
     yolo: (process.env.GDEV_YOLO ?? userCfg.GDEV_YOLO ?? "0") === "1",
+    mcpPrefix: process.env.GDEV_MCP_PREFIX ?? userCfg.GDEV_MCP_PREFIX ?? "🔧 ",
   };
 }
 
@@ -272,6 +280,8 @@ function parseArgs(argv) {
     resumeMode: false,
     resumeTarget: "",
     listSessions: false,
+    mcpOnly: false,
+    mcpPrefix: defaults.mcpPrefix,
     account: defaults.account,
     server: defaults.server,
     mode: normalizeModel(defaults.mode || "keep"),
@@ -299,6 +309,7 @@ function parseArgs(argv) {
     else if (a === "-c" || a === "--continue") opts.cont = true;
     else if (a === "-n" || a === "--new") opts.forceNew = true;
     else if (a === "--list" || a === "-l") opts.listSessions = true;
+    else if (a === "--mcp") opts.mcpOnly = true;
     else if (a === "--backend" && i + 1 < argv.length) {
       const b = argv[++i].toLowerCase();
       if (!["auto", "app", "ego"].includes(b)) {
@@ -1087,6 +1098,16 @@ async function executePromptApp(opts, rl) {
     if (lastSeenText) console.log(lastSeenText);
     return false;
   }
+  // Auto-prefix 🔧 on MCP conversations in Gemini.app sidebar so dev tasks stand out from casual chats
+  const rawPrefix = String(opts.mcpPrefix ?? "🔧 ").trim();
+  const prefixEnabled = Boolean(rawPrefix) && !["off", "none", "0", "false"].includes(rawPrefix.toLowerCase());
+  if (!opts.noMention && opts.server && prefixEnabled && finalTitle) {
+    const cleanWin = finalTitle.replace(/^Gemini\s*[-–—]\s*/, "").trim();
+    if (cleanWin && cleanWin !== "Gemini" && !/^(?:🔧|\[36\]|\[MCP\])/i.test(cleanWin) && !cleanWin.startsWith(rawPrefix)) {
+      const pfx = rawPrefix.endsWith(" ") ? rawPrefix : `${rawPrefix} `;
+      runAx(["rename", "--title-stdin"], `${pfx}${cleanWin}`, 10_000);
+    }
+  }
   console.log("\n" + finalReply + "\n");
   return true;
 }
@@ -1198,7 +1219,7 @@ async function main() {
 
   if (opts.listSessions) {
     if (opts.activeBackend === "app") {
-      console.log(formatAppSidebar(runAx(["sidebar"])));
+      console.log(formatAppSidebar(runAx(["sidebar"]), { mcpOnly: opts.mcpOnly }));
     } else {
       console.log(formatRecentList(state));
     }
@@ -1362,8 +1383,9 @@ async function main() {
         }
         return askNext();
       }
-      if (text === "/sessions" || text === "/ls") {
-        console.log(opts.activeBackend === "app" ? formatAppSidebar(runAx(["sidebar"])) : formatRecentList(curState));
+      if (text === "/sessions" || text === "/ls" || /^\/(?:sessions|ls)\s+mcp$/i.test(text)) {
+        const mcpOnly = /\bmcp$/i.test(text);
+        console.log(opts.activeBackend === "app" ? formatAppSidebar(runAx(["sidebar"]), { mcpOnly }) : formatRecentList(curState));
         return askNext();
       }
       if (text === "/resume" || text.startsWith("/resume ") || text === "/open" || text.startsWith("/open ")) {

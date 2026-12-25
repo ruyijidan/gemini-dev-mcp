@@ -211,3 +211,7 @@ GDEV_ACCOUNT=1        # ego 后端默认账号槽位（/u/0 或 /u/1）
   - 不论从飞书专属群还是在 Mac `Gemini.app` / 终端 `gdev` 发起对话，回复完成后都会自动同步卡片通知到飞书专属群；
   - 执行期间通过读取本地 `data/audit.log` 实时刷新 MCP 工具调用进度（零额外 token）。
 - 开启 [`agent-feishu-bridge`](https://github.com/ruyijidan/agent-feishu-bridge) 的 **Gemini 多任务话题群模式（`/topic gemini` + `threadPrefix`）** 后，1 个飞书原生话题 = 1 条 `Gemini.app` 对话，支持连续开多个话题并发执行，且网页端多开的新任务在完成或需要工具授权时会自动在群内新建独立话题并绑定。
+- **MCP 任务自动加 `🔧 ` 前缀与 `--mcp` 过滤**：
+  - `gdev-ax sidebar` 会提取每条对话永久不变的 `conv_id`，`gdev-ax select --conv-id <id>` 与 `gdev-ax rename --conv-id <id> --title-stdin` 可在后台不抢键盘焦点的情况下精准选择与重命名对话；
+  - `gdev` 与飞书 `relays/gdev` 默认会为 MCP 任务自动加上 `🔧 ` 前缀（可用 `GDEV_MCP_PREFIX` 自定义或设为 `off` 关闭），使网页版与 `Gemini.app` 左侧栏一眼区分 MCP 开发任务与日常闲聊，并支持 `gdev sessions --mcp` / `/gsessions mcp` 仅查看 MCP 任务。
+  - 提示：重新编译并 ad-hoc 签名 `GdevAX.app` 后，需在 macOS「系统设置 → 隐私与安全性 → 辅助功能」中**先点 `−` 删除旧条目再重新添加**以刷新 CDHash。

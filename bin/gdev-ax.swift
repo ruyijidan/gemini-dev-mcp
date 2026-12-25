@@ -98,7 +98,10 @@ let disclaimerKeywords: [String] = [
 struct CLIOptions {
     var command: String = "inspect"
     var match: String = ""
+    var convId: String = ""
     var index: Int = 0
+    var title: String = ""
+    var titleStdin: Bool = false
     var message: String = ""
     var messageStdin: Bool = false
     var clearInput: Bool = false
@@ -131,9 +134,17 @@ func parseArgsList(_ rawArgs: [String], stdinOverride: String? = nil) -> (opts: 
         case "--match", "-m":
             if i + 1 < rawArgs.count { opts.match = rawArgs[i + 1]; i += 1 }
             else { return (nil, ["ok": false, "error": "missing_match_value"], 1) }
+        case "--conv-id":
+            if i + 1 < rawArgs.count { opts.convId = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_conv_id_value"], 1) }
         case "--index":
             if i + 1 < rawArgs.count, let v = Int(rawArgs[i + 1]) { opts.index = v; i += 1 }
             else { return (nil, ["ok": false, "error": "invalid_index_value"], 1) }
+        case "--title":
+            if i + 1 < rawArgs.count { opts.title = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_title_value"], 1) }
+        case "--title-stdin":
+            opts.titleStdin = true
         case "--message":
             if i + 1 < rawArgs.count { opts.message = rawArgs[i + 1]; i += 1 }
             else { return (nil, ["ok": false, "error": "missing_message_value"], 1) }
@@ -163,20 +174,23 @@ func parseArgsList(_ rawArgs: [String], stdinOverride: String? = nil) -> (opts: 
         case "-h", "--help":
             return (nil, [
                 "ok": true,
-                "commands": ["status", "sidebar", "select", "new-chat", "inspect", "model", "set-model", "send", "approve", "--serve"]
+                "commands": ["status", "sidebar", "select", "rename", "new-chat", "inspect", "model", "set-model", "send", "approve", "--serve"]
             ], 0)
         default:
             return (nil, ["ok": false, "error": "unknown_arg", "arg": a], 1)
         }
         i += 1
     }
-    if opts.messageStdin {
+    if opts.messageStdin || opts.titleStdin {
+        let text: String
         if let ov = stdinOverride {
-            opts.message = ov
+            text = ov
         } else {
             let data = FileHandle.standardInput.readDataToEndOfFile()
-            opts.message = String(data: data, encoding: .utf8) ?? ""
+            text = String(data: data, encoding: .utf8) ?? ""
         }
+        if opts.messageStdin { opts.message = text }
+        if opts.titleStdin { opts.title = text }
     }
     return (opts, nil, 0)
 }
@@ -281,7 +295,7 @@ func isMainChatWindow(_ win: AXUIElement) -> Bool {
     guard strAttr(win, kAXSubroleAttribute) == "AXStandardWindow" else { return false }
     let title = strAttr(win, kAXTitleAttribute)
     if title.contains("用量限额") || title.contains("Usage limits") { return false }
-    return findSettableTextArea(in: win, depth: 0, maxDepth: 10) != nil
+    return findSidebarOutline(in: win) != nil || findSettableTextArea(in: win, depth: 0, maxDepth: 10) != nil
 }
 
 func findSidebarOutline(in win: AXUIElement) -> AXUIElement? {
@@ -339,6 +353,7 @@ func findGeminiMainWindow() -> MainWindowResult {
 struct SidebarItem {
     let index: Int
     let rowIndex: Int
+    let convId: String
     let label: String
     let titleClean: String
     let status: String
@@ -349,6 +364,7 @@ struct SidebarItem {
         return [
             "index": index,
             "row_index": rowIndex,
+            "conv_id": convId,
             "label": label,
             "title": titleClean,
             "status": status
@@ -408,9 +424,14 @@ func extractSidebarItems(from win: AXUIElement) -> (visible: Bool, outline: AXUI
             if trimmed.contains("按任务状态过滤对话") || trimmed.hasPrefix("Filter ") { continue }
             let parsed = parseSidebarLabel(trimmed)
             if !parsed.titleClean.isEmpty {
+                let rawId = strAttr(btn, kAXIdentifierAttribute)
+                let cid = rawId.hasPrefix("sidebar.conversation.")
+                    ? String(rawId.dropFirst("sidebar.conversation.".count))
+                    : rawId
                 items.append(SidebarItem(
                     index: items.count + 1,
                     rowIndex: rowIdx,
+                    convId: cid,
                     label: trimmed,
                     titleClean: parsed.titleClean,
                     status: parsed.status,
@@ -829,7 +850,10 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
             return (["ok": false, "error": "sidebar_not_visible"], 1)
         }
         var chosen: SidebarItem? = nil
-        if opts.index > 0 {
+        if !opts.convId.isEmpty {
+            let cid = opts.convId.trimmingCharacters(in: .whitespacesAndNewlines)
+            chosen = items.first(where: { $0.convId == cid || $0.convId == "c_\(cid)" })
+        } else if opts.index > 0 {
             chosen = items.first(where: { $0.index == opts.index })
         } else if !opts.match.isEmpty {
             let m = opts.match.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -863,6 +887,157 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
             "ok": true,
             "selected": item.toDict(),
             "window_title": newTitle
+        ], 0)
+
+    case "rename":
+        let newTitle = opts.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newTitle.isEmpty else {
+            return (["ok": false, "error": "empty_title"], 1)
+        }
+        // Optionally select target chat first if --conv-id / --index / --match provided
+        if !opts.convId.isEmpty || opts.index > 0 || !opts.match.isEmpty {
+            let (visible, outlineOpt, items) = extractSidebarItems(from: win)
+            guard visible, let outline = outlineOpt else {
+                return (["ok": false, "error": "sidebar_not_visible"], 1)
+            }
+            var chosen: SidebarItem? = nil
+            if !opts.convId.isEmpty {
+                let cid = opts.convId.trimmingCharacters(in: .whitespacesAndNewlines)
+                chosen = items.first(where: { $0.convId == cid || $0.convId == "c_\(cid)" })
+            } else if opts.index > 0 {
+                chosen = items.first(where: { $0.index == opts.index })
+            } else if !opts.match.isEmpty {
+                let m = opts.match.trimmingCharacters(in: .whitespacesAndNewlines)
+                chosen = items.first(where: { $0.titleClean == m })
+                    ?? items.first(where: { $0.titleClean.contains(m) || $0.label.contains(m) })
+            }
+            guard let item = chosen else {
+                return (["ok": false, "error": "sidebar_item_not_found"], 1)
+            }
+            if !strAttr(win, kAXTitleAttribute).contains(item.titleClean) {
+                _ = AXUIElementSetAttributeValue(item.row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementSetAttributeValue(outline, kAXSelectedRowsAttribute as CFString, [item.row] as CFArray)
+                usleep(600_000)
+                if !strAttr(win, kAXTitleAttribute).contains(item.titleClean) {
+                    _ = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
+                    usleep(650_000)
+                }
+            }
+        }
+
+        func findByIdLocal(_ el: AXUIElement, _ targetId: String, d: Int = 0) -> AXUIElement? {
+            if d > 8 { return nil }
+            if strAttr(el, kAXIdentifierAttribute) == targetId { return el }
+            let role = strAttr(el, kAXRoleAttribute)
+            if role == "AXOutline" || role == "AXTable" { return nil }
+            for k in children(of: el).prefix(30) {
+                if let f = findByIdLocal(k, targetId, d: d + 1) { return f }
+            }
+            return nil
+        }
+        func findRoleLocal(_ el: AXUIElement, _ targetRole: String, d: Int = 0) -> [AXUIElement] {
+            if d > 8 { return [] }
+            let role = strAttr(el, kAXRoleAttribute)
+            if role == targetRole { return [el] }
+            if role == "AXOutline" || role == "AXTable" { return [] }
+            var res: [AXUIElement] = []
+            for k in children(of: el).prefix(30) { res.append(contentsOf: findRoleLocal(k, targetRole, d: d + 1)) }
+            return res
+        }
+        func findSettableField(_ el: AXUIElement, d: Int = 0) -> AXUIElement? {
+            if d > 8 { return nil }
+            if strAttr(el, kAXRoleAttribute) == "AXTextField" && isAttrSettable(el, kAXValueAttribute) { return el }
+            for k in children(of: el).prefix(30) { if let f = findSettableField(k, d: d + 1) { return f } }
+            return nil
+        }
+        func pressSheetButton(_ sheet: AXUIElement, ids: [String], labels: [String]) -> Bool {
+            if let b = findButtonInSubtree(sheet, maxDepth: 8, predicate: { el, combined in
+                let ident = strAttr(el, kAXIdentifierAttribute)
+                if ids.contains(ident) { return true }
+                for lbl in labels where combined == lbl || combined.contains(lbl) { return true }
+                return false
+            }) {
+                return AXUIElementPerformAction(b, kAXPressAction as CFString) == .success
+            }
+            return false
+        }
+
+        guard let moreBtn = findByIdLocal(win, "more_button") else {
+            return (["ok": false, "error": "more_button_not_found"], 1)
+        }
+        if opts.dryRun {
+            return (["ok": true, "dry_run": true, "would_rename_to": newTitle, "window_title": strAttr(win, kAXTitleAttribute)], 0)
+        }
+
+        if let appEl = mainWin.appEl { AXUIElementSetMessagingTimeout(appEl, 1.5) }
+        defer { if let appEl = mainWin.appEl { AXUIElementSetMessagingTimeout(appEl, 5.0) } }
+
+        // Raise window softly (without activating app / stealing keyboard focus) so AppKit NSMenu dispatches Rename cleanly
+        _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        usleep(180_000)
+
+        var menuOpt: AXUIElement? = nil
+        for _ in 0..<3 {
+            _ = AXUIElementPerformAction(moreBtn, kAXPressAction as CFString)
+            for _ in 0..<4 {
+                usleep(180_000)
+                if let m = findRoleLocal(win, "AXMenu").first { menuOpt = m; break }
+            }
+            if menuOpt != nil { break }
+        }
+
+        guard let menu = menuOpt,
+              let renameItem = children(of: menu).first(where: {
+                  let t = strAttr($0, kAXTitleAttribute)
+                  return t == "重命名" || t == "Rename"
+              }) else {
+            for m in findRoleLocal(win, "AXMenu") { _ = AXUIElementPerformAction(m, kAXCancelAction as CFString) }
+            return (["ok": false, "error": "rename_menu_item_not_found"], 4)
+        }
+
+        _ = AXUIElementPerformAction(renameItem, kAXPressAction as CFString)
+        var sheetOpt: AXUIElement? = nil
+        for _ in 0..<8 {
+            usleep(200_000)
+            if let s = findRoleLocal(win, "AXSheet").first { sheetOpt = s; break }
+        }
+
+        guard let sheet = sheetOpt,
+              let textField = findSettableField(sheet) else {
+            return (["ok": false, "error": "rename_sheet_not_found"], 4)
+        }
+
+        let oldTitle = strAttr(textField, kAXValueAttribute)
+        if oldTitle == newTitle {
+            _ = pressSheetButton(sheet, ids: ["tab_stop_取消", "tab_stop_Cancel"], labels: ["取消", "Cancel"])
+            return ([
+                "ok": true,
+                "changed": false,
+                "old_title": oldTitle,
+                "new_title": newTitle,
+                "window_title": strAttr(win, kAXTitleAttribute)
+            ], 0)
+        }
+
+        let setErr = AXUIElementSetAttributeValue(textField, kAXValueAttribute as CFString, newTitle as CFTypeRef)
+        if setErr != .success {
+            _ = pressSheetButton(sheet, ids: ["tab_stop_取消", "tab_stop_Cancel"], labels: ["取消", "Cancel"])
+            return (["ok": false, "error": "set_rename_value_failed", "ax_error": Int(setErr.rawValue)], 4)
+        }
+        usleep(180_000)
+
+        let confirmed = pressSheetButton(sheet, ids: ["tab_stop_确认", "tab_stop_Confirm", "tab_stop_Rename", "tab_stop_Save"], labels: ["确认", "保存", "重命名", "Confirm", "Save", "Rename"])
+        if !confirmed {
+            _ = pressSheetButton(sheet, ids: ["tab_stop_取消", "tab_stop_Cancel"], labels: ["取消", "Cancel"])
+            return (["ok": false, "error": "rename_confirm_button_not_found"], 4)
+        }
+        usleep(550_000)
+        return ([
+            "ok": true,
+            "changed": true,
+            "old_title": oldTitle,
+            "new_title": newTitle,
+            "window_title": strAttr(win, kAXTitleAttribute)
         ], 0)
 
     case "new-chat":
@@ -1291,7 +1466,8 @@ guard let opts = parsedCLI.opts else {
 if opts.viaSocket || !AXIsProcessTrusted() {
     if FileManager.default.fileExists(atPath: opts.socketPath) {
         let forwardArgs = cliArgs.filter { $0 != "--via-socket" }
-        if let (resDict, code) = callSocketServer(path: opts.socketPath, args: forwardArgs, stdinText: opts.messageStdin ? opts.message : "") {
+        let forwardStdin = opts.messageStdin ? opts.message : (opts.titleStdin ? opts.title : "")
+        if let (resDict, code) = callSocketServer(path: opts.socketPath, args: forwardArgs, stdinText: forwardStdin) {
             printJSONAndExit(resDict, code: code)
         }
     }
