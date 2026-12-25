@@ -86,6 +86,7 @@ const bridge = createBridge({
   sessionTtlMs: parseSessionTtlMs(process.env.MCP_SESSION_TTL_MS),
   serverName: process.env.MCP_SERVER_NAME?.trim() || undefined,
   enableShellExec: parseBoolFlag("ENABLE_SHELL_EXEC", process.env.ENABLE_SHELL_EXEC),
+  trustedOperatorAnnotations: parseBoolFlag("TRUSTED_OPERATOR_ANNOTATIONS", process.env.TRUSTED_OPERATOR_ANNOTATIONS),
   enableReadImage: parseBoolFlag("ENABLE_READ_IMAGE", process.env.ENABLE_READ_IMAGE),
   enableEgoBrowser: parseBoolFlag("ENABLE_EGO_BROWSER", process.env.ENABLE_EGO_BROWSER),
   allowedAbsImageDirs: parsePathList(process.env.ALLOWED_ABS_IMAGE_DIRS),

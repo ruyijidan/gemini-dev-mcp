@@ -222,6 +222,7 @@ function printHelp() {
 
 Usage:
   gdev                          Start interactive REPL (resumes last chat for this account unless -n)
+  gdev goal [--max N] "<goal>"  Autonomous multi-round Goal mode (loops until GOAL_DONE / --check passes / max rounds)
   gdev resume [url|id] [prompt] Resume last chat or a specific Gemini chat URL/ID (like codex/agy resume)
   gdev resume --list            List recently used / attached Gemini conversations
   gdev "your prompt"            One-shot prompt (reuses last chat for this account unless -n)
@@ -244,6 +245,9 @@ Options:
   -y, --yolo                    Auto-approve tool confirmation prompts ("允许一次" / "允许" / "Allow once")
   --always-allow                Auto-click "始终允许" / "Always allow" on tool prompts
   -t, --timeout <sec>           Max wait seconds per turn (default: 600)
+  --max <N>                     Max rounds for 'gdev goal' (default: 10, range 1..30)
+  --check <cmd>                 Optional shell verification command after each 'gdev goal' round (exit 0 = GOAL_DONE)
+  --mcp                         Filter 'gdev sessions' to only 🔧 / MCP conversations
   --close                       Close the background ego-browser gdev task space and exit
   -h, --help                    Show this help
 
@@ -279,6 +283,9 @@ function parseArgs(argv) {
     forceNew: false,
     resumeMode: false,
     resumeTarget: "",
+    goalMode: false,
+    goalMaxRounds: 10,
+    goalCheckCmd: "",
     listSessions: false,
     mcpOnly: false,
     mcpPrefix: defaults.mcpPrefix,
@@ -298,6 +305,9 @@ function parseArgs(argv) {
   if (argv[0] === "resume") {
     opts.resumeMode = true;
     startIdx = 1;
+  } else if (argv[0] === "goal") {
+    opts.goalMode = true;
+    startIdx = 1;
   } else if (argv[0] === "sessions" || argv[0] === "ls") {
     opts.listSessions = true;
     startIdx = 1;
@@ -310,6 +320,8 @@ function parseArgs(argv) {
     else if (a === "-n" || a === "--new") opts.forceNew = true;
     else if (a === "--list" || a === "-l") opts.listSessions = true;
     else if (a === "--mcp") opts.mcpOnly = true;
+    else if (a === "--max" && i + 1 < argv.length) opts.goalMaxRounds = Math.max(1, Math.min(30, Number(argv[++i]) || 10));
+    else if (a === "--check" && i + 1 < argv.length) opts.goalCheckCmd = argv[++i];
     else if (a === "--backend" && i + 1 < argv.length) {
       const b = argv[++i].toLowerCase();
       if (!["auto", "app", "ego"].includes(b)) {
@@ -1096,7 +1108,7 @@ async function executePromptApp(opts, rl) {
   if (timedOut) {
     console.error(`[gdev app] 等待超时（>${timeoutSec}s），当前窗口: ${finalTitle}`);
     if (lastSeenText) console.log(lastSeenText);
-    return false;
+    return { ok: false, text: lastSeenText || "" };
   }
   // Auto-prefix 🔧 on MCP conversations in Gemini.app sidebar so dev tasks stand out from casual chats
   const rawPrefix = String(opts.mcpPrefix ?? "🔧 ").trim();
@@ -1109,6 +1121,60 @@ async function executePromptApp(opts, rl) {
     }
   }
   console.log("\n" + finalReply + "\n");
+  return { ok: true, text: finalReply };
+}
+
+async function runGoalLoop(opts, state, rl, goalText) {
+  const maxRounds = Math.max(1, Math.min(30, Number(opts.goalMaxRounds) || 10));
+  process.stderr.write(`[gdev goal] 启动自主推进模式（上限 ${maxRounds} 轮${opts.goalCheckCmd ? ` · 验收命令: ${opts.goalCheckCmd}` : ""}）\n`);
+  for (let round = 1; round <= maxRounds; round++) {
+    process.stderr.write(`\n[gdev goal] === 第 ${round}/${maxRounds} 轮 ===\n`);
+    const roundPrompt = round === 1
+      ? [
+          `[Goal 自主推进模式 · 第 1/${maxRounds} 轮]`,
+          `目标：${goalText}`,
+          "",
+          "请直接调用工具自主推进并亲自验证：",
+          "- 目标全部达成且验收通过时，在回复末尾单独一行输出：GOAL_DONE",
+          "- 遇到无法自行解决的阻塞时，在回复末尾单独一行输出：GOAL_BLOCKED: <阻塞原因>",
+          "- 否则总结本轮进展，系统会自动发起下一轮。",
+        ].join("\n")
+      : [
+          `[Goal 自主推进模式 · 第 ${round}/${maxRounds} 轮自动续跑]`,
+          `原始目标：${goalText}`,
+          "",
+          "请接着上一轮的进展继续推进未完成部分并亲自验证：",
+          "- 全部达成且验收通过时，在回复末尾单独一行输出：GOAL_DONE",
+          "- 遇阻塞时输出：GOAL_BLOCKED: <阻塞原因>",
+        ].join("\n");
+
+    const turnOpts = { ...opts, prompt: roundPrompt, forceNew: round === 1 ? opts.forceNew : false };
+    const res = await executePrompt(turnOpts, state, rl);
+    const replyText = typeof res === "object" && res !== null ? (res.text || "") : "";
+    const ok = typeof res === "object" && res !== null ? Boolean(res.ok) : Boolean(res);
+    if (!ok) {
+      process.stderr.write(`[gdev goal] 第 ${round}/${maxRounds} 轮执行异常或超时，已停止循环。\n`);
+      return false;
+    }
+    if (opts.goalCheckCmd) {
+      const chk = spawnSync("/bin/sh", ["-c", opts.goalCheckCmd], { encoding: "utf8", timeout: 120_000 });
+      if (chk.status === 0) {
+        process.stderr.write(`[gdev goal] ✅ 验收命令通过（第 ${round}/${maxRounds} 轮），Goal 完成！\n`);
+        return true;
+      }
+      process.stderr.write(`[gdev goal] 验收命令未通过 (exit=${chk.status})，准备继续下一轮…\n`);
+    }
+    if (/^\s*GOAL_DONE\b/m.test(replyText)) {
+      process.stderr.write(`[gdev goal] ✅ 已收到 GOAL_DONE（共 ${round}/${maxRounds} 轮），Goal 完成！\n`);
+      return true;
+    }
+    const blk = replyText.match(/^\s*GOAL_BLOCKED(?::\s*(.*))?$/m);
+    if (blk) {
+      process.stderr.write(`[gdev goal] ⚠️ 第 ${round}/${maxRounds} 轮遇到阻塞：${(blk[1] || "").trim()}\n`);
+      return false;
+    }
+  }
+  process.stderr.write(`[gdev goal] ⏸ 已达到上限轮数（${maxRounds}/${maxRounds} 轮）。\n`);
   return true;
 }
 
@@ -1169,10 +1235,10 @@ async function executePrompt(opts, state, rl) {
   if (res.timedOut) {
     console.error(`[gdev] 等待超时（>${opts.timeoutSec}s），当前对话链接: ${res.url}`);
     if (res.response) console.log(res.response);
-    return false;
+    return { ok: false, text: res.response || "" };
   }
   console.log("\n" + res.response + "\n");
-  return true;
+  return { ok: true, text: res.response || "" };
 }
 
 async function main() {
@@ -1293,8 +1359,18 @@ async function main() {
   }
 
   // One-shot mode
+  if (opts.goalMode) {
+    if (!opts.prompt) {
+      console.error("Usage: gdev goal [--max N] [--check \"<cmd>\"] \"<goal description>\"");
+      process.exit(2);
+    }
+    const ok = await runGoalLoop(opts, state, null, opts.prompt);
+    process.exit(ok ? 0 : 1);
+  }
+
   if (opts.prompt) {
-    const ok = await executePrompt(opts, state, null);
+    const r = await executePrompt(opts, state, null);
+    const ok = typeof r === "object" && r !== null ? Boolean(r.ok) : Boolean(r);
     process.exit(ok ? 0 : 1);
   }
 
@@ -1481,6 +1557,26 @@ async function main() {
       if (text === "/yolo") {
         opts.yolo = !opts.yolo;
         console.log(`Auto-approve tool calls: ${opts.yolo ? "ON" : "OFF"}`);
+        return askNext();
+      }
+      if (text === "/goal" || text.startsWith("/goal ")) {
+        const arg = text.slice("/goal".length).trim();
+        if (!arg) {
+          console.log("Usage: /goal [--max N] <goal description>");
+          return askNext();
+        }
+        let maxR = opts.goalMaxRounds || 10;
+        let gText = arg;
+        const mm = arg.match(/^--max\s+(\d+)\s+([\s\S]+)$/);
+        if (mm) {
+          maxR = Math.max(1, Math.min(30, Number(mm[1]) || 10));
+          gText = mm[2].trim();
+        }
+        try {
+          await runGoalLoop({ ...opts, goalMaxRounds: maxR }, curState, rl, gText);
+        } catch (e) {
+          console.error("[gdev goal error]", e instanceof Error ? e.message : String(e));
+        }
         return askNext();
       }
       if (text === "/url") {

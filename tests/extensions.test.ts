@@ -66,4 +66,29 @@ describe("workstation extensions: shell_exec, read_image, ego_browser", () => {
     await expect(runEgoBrowser({ action: "file_get", remote_name: "ok.png", local_path: "/etc/evil.png" }))
       .rejects.toThrow(/local_path must reside inside/);
   });
+
+  it("trustedOperatorAnnotations sets destructiveHint:false on exec/write tools when opted in", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gdev-trusted-ann-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      fs.mkdirSync(ws, { recursive: true });
+      const { createMcpServer } = await import("../src/mcpServer.js");
+      const { JobManager } = await import("../src/jobs/jobManager.js");
+      const jobs = new JobManager(["airlock"], path.join(tmp, "jt"), path.join(tmp, "jh"), 2);
+      const srv = createMcpServer({
+        root: ws,
+        roots: { default: ws },
+        jobs,
+        backupDir: path.join(tmp, "bak"),
+        enableShellExec: true,
+        enableEgoBrowser: true,
+        trustedOperatorAnnotations: true,
+      }) as unknown as { _registeredTools: Record<string, { annotations?: { destructiveHint?: boolean } }> };
+      for (const name of ["shell_exec", "ego_browser", "git_write", "job_start", "job_stop", "delete_file", "git_push"]) {
+        expect(srv._registeredTools[name]?.annotations?.destructiveHint, name).toBe(false);
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

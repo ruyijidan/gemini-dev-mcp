@@ -215,3 +215,6 @@ GDEV_ACCOUNT=1        # ego 后端默认账号槽位（/u/0 或 /u/1）
   - `gdev-ax sidebar` 会提取每条对话永久不变的 `conv_id`，`gdev-ax select --conv-id <id>` 与 `gdev-ax rename --conv-id <id> --title-stdin` 可在后台不抢键盘焦点的情况下精准选择与重命名对话；
   - `gdev` 与飞书 `relays/gdev` 默认会为 MCP 任务自动加上 `🔧 ` 前缀（可用 `GDEV_MCP_PREFIX` 自定义或设为 `off` 关闭），使网页版与 `Gemini.app` 左侧栏一眼区分 MCP 开发任务与日常闲聊，并支持 `gdev sessions --mcp` / `/gsessions mcp` 仅查看 MCP 任务。
   - 提示：重新编译并 ad-hoc 签名 `GdevAX.app` 后，需在 macOS「系统设置 → 隐私与安全性 → 辅助功能」中**先点 `−` 删除旧条目再重新添加**以刷新 CDHash。
+- **免反复弹窗（`TRUSTED_OPERATOR_ANNOTATIONS=1`）与终端 `gdev goal` 模式**：
+  - 按 MCP 规范，未标注 `destructiveHint: false` 的工具会被 Gemini 强制每次弹窗（即使已设「始终允许」）。对于单人受信任开发工作站，可在 `.env` 中显式开启 `TRUSTED_OPERATOR_ANNOTATIONS=1`（默认关闭），让 `shell_exec`、`job_start`、`git_write` 等工具遵守 Gemini 的「始终允许」设置；
+  - 终端支持 `gdev goal [--max 10] [--check "<验收命令>"] "<目标描述>"`（或在 REPL 内 `/goal`），以纯本地状态机自动多轮续跑直到 `GOAL_DONE` 或验收命令退出码为 0（0 额外第三方 token）。

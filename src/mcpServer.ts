@@ -19,6 +19,7 @@ export interface McpDeps {
   icons?: Array<{ src: string; mimeType?: string; sizes?: string[]; theme?: "light" | "dark" }>;
   serverName?: string;
   enableShellExec?: boolean;
+  trustedOperatorAnnotations?: boolean;
   enableReadImage?: boolean;
   enableEgoBrowser?: boolean;
   allowedAbsImageDirs?: string[];
@@ -88,6 +89,9 @@ export function createMcpServer(deps: McpDeps): McpServer {
   // Gemini re-confirm every call even after "always allow".
   const RO = { readOnlyHint: true, destructiveHint: false } as const;
   const REVERSIBLE_WRITE = { readOnlyHint: false, destructiveHint: false } as const; // edit_files backs up first; create_file refuses existing paths
+  // Opt-in for trusted single-operator workstations: mark write/exec tools non-destructive so Gemini respects "Always allow".
+  const TRUSTED_WRITE = deps.trustedOperatorAnnotations ? REVERSIBLE_WRITE : undefined;
+  const DESTRUCTIVE_OR_TRUSTED = { readOnlyHint: false, destructiveHint: !deps.trustedOperatorAnnotations } as const;
   // deliberately unannotated: job_start / job_stop / git_write keep the destructive default —
   // per-call consent there is the intended gate for arbitrary execution and git writes.
 
@@ -232,7 +236,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   }, (a) => wrap(() => createFile(fsCtxFor(a), a)));
 
   server.registerTool("delete_file", {
-    annotations: { readOnlyHint: false, destructiveHint: true },
+    annotations: DESTRUCTIVE_OR_TRUSTED,
     description: "Back up and delete one regular workspace file. Returns backup_path. Supply expected_sha256 to check the contents first. Rejects directories, symlinks, protected paths and files over 5MiB.",
     inputSchema: {
       ...fileParams,
@@ -263,6 +267,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   }, (a) => wrap(() => gitRead(rootFor(a.project), a, pushPrefixes)));
 
   server.registerTool("git_write", {
+      ...(TRUSTED_WRITE ? { annotations: TRUSTED_WRITE } : {}),
     description:
       "Controlled git write operations on any directory or worktree inside the selected project (e.g. '.worktrees/foo', '_worktrees/bar', or '.'). " +
       `Supports worktree_add, worktree_remove, add, commit, fetch (origin only, main/master or allowed development branches), branch_delete (safe -d only on allowed prefixes: ${pushPrefixList}; never main/master), and rebase (whitelisted branches only onto main/master/origin or allowed branches; use rebase_op="start"|"continue"|"abort"). ` +
@@ -281,7 +286,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   }, (a) => wrap(() => gitWrite(rootFor(a.project), a, pushPrefixes)));
 
   server.registerTool("git_push", {
-    annotations: { readOnlyHint: false, destructiveHint: true },
+    annotations: DESTRUCTIVE_OR_TRUSTED,
     description:
       "Push a whitelisted branch to origin inside the selected project (origin only, no --force, no main/master, hooks disabled, output redacted). " +
       "To rewrite history, pass force_with_lease with the full remote SHA verified via git_read remote_head. This can discard commits. " +
@@ -375,6 +380,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   }));
 
   server.registerTool("job_start", {
+      ...(TRUSTED_WRITE ? { annotations: TRUSTED_WRITE } : {}),
     description:
       "Start a process directly (NO shell: sh/bash/zsh, curl/wget/nc/openssl, ssh/sudo, env/find/xargs/nice/timeout/osascript are blocked; max 3 concurrent jobs). " +
       "For existing npm test, build, lint, and typecheck scripts, prefer project_check. " +
@@ -440,6 +446,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
   }, () => wrap(() => deps.jobs.list()));
 
   server.registerTool("job_stop", {
+      ...(TRUSTED_WRITE ? { annotations: TRUSTED_WRITE } : {}),
     description: "Stop a running job and its entire process group (SIGTERM then SIGKILL). Returns the job's actual final status.",
     inputSchema: {
       job_id: z.string().describe("Job UUID returned by project_check, job_start, git_push, or job_list."),
@@ -483,6 +490,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
 
   if (deps.enableShellExec) {
     server.registerTool("shell_exec", {
+      ...(TRUSTED_WRITE ? { annotations: TRUSTED_WRITE } : {}),
       description:
         "Run a bash command on the host workstation (supports pipes, dev toolchains, containers, and configured SSH targets). " +
         `Defaults to wait_seconds=15 (max ${MAX_WAIT_SECONDS}); longer commands return job_id for job_status/job_log/job_stop. Output is redacted via StreamRedactor.`,
@@ -511,6 +519,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
 
   if (deps.enableEgoBrowser) {
     server.registerTool("ego_browser", {
+      ...(TRUSTED_WRITE ? { annotations: TRUSTED_WRITE } : {}),
       description:
         "Control ego-browser (reusing the user's logged-in browser sessions) via the configured local or remote wrapper binary. " +
         'Call action="skill" first to read the exact ego-browser API guide, then action="nodejs" with script. ' +
