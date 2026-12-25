@@ -235,7 +235,7 @@ Options:
   --thinking <low|medium|high>  Thinking level for Neon/Carbon (低 / 中 / 高)
   -y, --yolo                    Auto-approve tool confirmation prompts ("允许一次" / "允许" / "Allow once")
   --always-allow                Auto-click "始终允许" / "Always allow" on tool prompts
-  -t, --timeout <sec>           Max wait seconds per turn (default: 240)
+  -t, --timeout <sec>           Max wait seconds per turn (default: 600)
   --close                       Close the background ego-browser gdev task space and exit
   -h, --help                    Show this help
 
@@ -279,7 +279,7 @@ function parseArgs(argv) {
     noMention: false,
     yolo: defaults.yolo,
     alwaysAllow: false,
-    timeoutSec: 240,
+    timeoutSec: 600,
     openUrl: "",
     closeOnly: false,
     help: false,

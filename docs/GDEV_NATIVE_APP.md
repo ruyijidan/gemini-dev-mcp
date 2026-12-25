@@ -201,3 +201,12 @@ GDEV_ACCOUNT=1        # ego 后端默认账号槽位（/u/0 或 /u/1）
   - `gdev` 默认 `GDEV_MODE=keep`，会完整保留对话里已选好的 `Carbon 高` / `Neon 高` 等思考模式，仅在你显式传入 `--model` 或 `/model` 时切换。
 - **需要每次追问都打 `@Server` 吗？**
   - 不需要。新会话首轮激活 MCP 连接后，同对话内后续追问直接描述任务即可；在浏览器 CDP 模式下每轮硬塞 `@` 芯片反而容易导致思考模式拒答。
+
+---
+
+## 7. 长任务超时与飞书双向同步提示
+
+- `gdev` 单轮等待超时默认 **`600s`**（10 分钟，适配 `Carbon 高` / `Neon 高` 多轮 MCP 工具调用），也可用 `-t <秒>` 覆盖。
+- 搭配 [`agent-feishu-bridge`](https://github.com/ruyijidan/agent-feishu-bridge) 的 `relays/gdev/relay.mjs` 与 `native-replies.json` 使用时：
+  - 不论从飞书专属群还是在 Mac `Gemini.app` / 终端 `gdev` 发起对话，回复完成后都会自动同步卡片通知到飞书专属群；
+  - 执行期间通过读取本地 `data/audit.log` 实时刷新 MCP 工具调用进度（零额外 token）。
