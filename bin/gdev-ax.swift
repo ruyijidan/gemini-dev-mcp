@@ -627,7 +627,14 @@ func parseChatRow(_ row: AXUIElement, rowIndex: Int) -> (isUser: Bool, userText:
     return (false, "", nil)
 }
 
-func inspectChatWindow(_ win: AXUIElement) -> ChatSnapshot {
+func parseTurnCount(_ desc: String) -> Int {
+    guard !desc.isEmpty else { return 0 }
+    let digits = desc.components(separatedBy: CharacterSet.decimalDigits.inverted).filter { !$0.isEmpty }
+    if let first = digits.first, let n = Int(first) { return n }
+    return 0
+}
+
+func inspectChatWindow(_ win: AXUIElement, scanRows: Bool = true, tailRows: Int = 6, scanPermRows: Bool = true) -> ChatSnapshot {
     var snap = ChatSnapshot()
     snap.windowTitle = strAttr(win, kAXTitleAttribute)
 
@@ -732,37 +739,52 @@ func inspectChatWindow(_ win: AXUIElement) -> ChatSnapshot {
     snap.isGenerating = sawStop
     snap.totalChatRows = chatRows.count
 
-    var lastAssistant: AssistantRow? = nil
-    for (idx, row) in chatRows.enumerated() {
-        let parsed = parseChatRow(row, rowIndex: idx)
-        if parsed.isUser {
-            snap.userCount += 1
-            snap.lastUserText = parsed.userText
-        } else if let a = parsed.assistant {
-            snap.assistantCount += 1
-            if !a.text.isEmpty || lastAssistant == nil {
-                lastAssistant = a
-            } else if a.hasCopy, let prev = lastAssistant {
-                lastAssistant = AssistantRow(rowIndex: prev.rowIndex, hasCopy: true, text: prev.text)
+    if scanRows {
+        let sliceStart = max(0, chatRows.count - max(1, tailRows))
+        var tailUsers = 0
+        var tailAssistants = 0
+        var lastAssistant: AssistantRow? = nil
+        for idx in sliceStart..<chatRows.count {
+            let parsed = parseChatRow(chatRows[idx], rowIndex: idx)
+            if parsed.isUser {
+                tailUsers += 1
+                snap.lastUserText = parsed.userText
+            } else if let a = parsed.assistant {
+                tailAssistants += 1
+                if !a.text.isEmpty || lastAssistant == nil {
+                    lastAssistant = a
+                } else if a.hasCopy, let prev = lastAssistant {
+                    lastAssistant = AssistantRow(rowIndex: prev.rowIndex, hasCopy: true, text: prev.text)
+                }
             }
         }
-    }
-    if let la = lastAssistant {
-        snap.lastAssistantHasCopy = la.hasCopy
-        snap.lastAssistantText = la.text
-    }
-
-    if let sheets = copyAttr(win, "AXSheets") as? [AXUIElement] {
-        for s in sheets {
-            scanPermissions(in: s, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true)
+        if sliceStart == 0 {
+            snap.userCount = tailUsers
+            snap.assistantCount = tailAssistants
+        } else {
+            let turns = parseTurnCount(snap.turnScrubberDesc)
+            snap.userCount = max(turns, (sliceStart / 2) + tailUsers)
+            snap.assistantCount = max(turns, ((sliceStart + 1) / 2) + tailAssistants)
+        }
+        if let la = lastAssistant {
+            snap.lastAssistantHasCopy = la.hasCopy
+            snap.lastAssistantText = la.text
         }
     }
-    for m in modalElements {
-        scanPermissions(in: m, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true)
-    }
-    for (idx, row) in chatRows.suffix(3).enumerated() {
-        let checkTexts = idx >= max(0, min(3, chatRows.count) - 2)
-        scanPermissions(in: row, inModal: false, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: checkTexts)
+
+    if scanPermRows {
+        if let sheets = copyAttr(win, "AXSheets") as? [AXUIElement] {
+            for s in sheets {
+                scanPermissions(in: s, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true)
+            }
+        }
+        for m in modalElements {
+            scanPermissions(in: m, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true)
+        }
+        for (idx, row) in chatRows.suffix(3).enumerated() {
+            let checkTexts = idx >= max(0, min(3, chatRows.count) - 2)
+            scanPermissions(in: row, inModal: false, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: checkTexts)
+        }
     }
     snap.permissionMatches = permMatches
     snap.permissionTexts = permTexts
@@ -1061,7 +1083,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
             return (["ok": true, "dry_run": true, "button": buttonInfo(btn)], 0)
         }
         var lastErr: AXError = .success
-        var after = inspectChatWindow(win)
+        var after = inspectChatWindow(win, scanRows: false, scanPermRows: false)
         for attempt in 0..<2 {
             // Soft AXRaise (does not steal keyboard focus) so background Gemini.app accepts the New Chat press
             _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
@@ -1072,7 +1094,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
             lastErr = AXUIElementPerformAction(pressBtn, kAXPressAction as CFString)
             for _ in 0..<6 {
                 usleep(280_000)
-                after = inspectChatWindow(win)
+                after = inspectChatWindow(win, scanRows: false, scanPermRows: false)
                 if after.totalChatRows == 0 { break }
             }
             if after.totalChatRows == 0 { break }
@@ -1099,7 +1121,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
         return (d, 0)
 
     case "model":
-        let snap = inspectChatWindow(win)
+        let snap = inspectChatWindow(win, scanRows: false, scanPermRows: false)
         return ([
             "ok": true,
             "model_desc": snap.modelDesc,
@@ -1107,7 +1129,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
         ], 0)
 
     case "set-model":
-        let snap = inspectChatWindow(win)
+        let snap = inspectChatWindow(win, scanRows: false, scanPermRows: false)
         guard let mb = snap.modelButton else {
             return (["ok": false, "error": "model_selector_not_found"], 1)
         }
@@ -1208,7 +1230,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
         return (["ok": true, "changed": changed, "model_desc": finalDesc], 0)
 
     case "approve":
-        let snap = inspectChatWindow(win)
+        let snap = inspectChatWindow(win, scanRows: false, scanPermRows: true)
         guard !snap.permissionMatches.isEmpty else {
             return (["ok": false, "error": "no_permission_buttons"], 1)
         }
@@ -1250,7 +1272,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
 
     case "send":
         let trimmed = opts.message.trimmingCharacters(in: .whitespacesAndNewlines)
-        let snap = inspectChatWindow(win)
+        let snap = inspectChatWindow(win, scanRows: false, scanPermRows: true)
         if snap.hasPermissionPrompt || snap.sheetsCount > 0 {
             return (["ok": false, "blocked_by": "permission_prompt_present", "inspect": snap.toDict()], 3)
         }
@@ -1281,7 +1303,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
         }
         usleep(400_000)
 
-        let postSnap = inspectChatWindow(win)
+        let postSnap = inspectChatWindow(win, scanRows: false, scanPermRows: false)
         guard let container = postSnap.composerContainer else {
             _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
             return (["ok": false, "error": "composer_container_missing_after_set"], 4)
@@ -1297,7 +1319,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
             return (["ok": false, "error": "send_button_press_failed", "ax_error": Int(pressErr.rawValue)], 4)
         }
         usleep(800_000)
-        let verify = inspectChatWindow(win)
+        let verify = inspectChatWindow(win, scanRows: false, scanPermRows: false)
         return ([
             "ok": true,
             "verified_sent": verify.isGenerating || verify.inputValueLen == 0,
