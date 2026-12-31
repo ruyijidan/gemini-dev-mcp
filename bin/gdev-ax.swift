@@ -1097,17 +1097,24 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
         }
         _ = AXUIElementSetAttributeValue(item.row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(outline, kAXSelectedRowsAttribute as CFString, [item.row] as CFArray)
-        usleep(600_000)
+        usleep(450_000)
         var newTitle = strAttr(win, kAXTitleAttribute)
-        if !newTitle.contains(item.titleClean) {
+        let targetNorm = normalizeChatTitleForMatch(item.titleClean)
+        if normalizeChatTitleForMatch(newTitle) != targetNorm {
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+            usleep(120_000)
             _ = AXUIElementPerformAction(item.button, kAXPressAction as CFString)
-            usleep(700_000)
-            newTitle = strAttr(win, kAXTitleAttribute)
+            for _ in 0..<4 {
+                usleep(300_000)
+                newTitle = strAttr(win, kAXTitleAttribute)
+                if normalizeChatTitleForMatch(newTitle) == targetNorm { break }
+            }
         }
         return ([
             "ok": true,
             "selected": item.toDict(),
-            "window_title": newTitle
+            "window_title": newTitle,
+            "title_matched": normalizeChatTitleForMatch(newTitle) == targetNorm
         ], 0)
 
     case "rename":

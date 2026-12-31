@@ -1058,6 +1058,12 @@ async function executePromptApp(opts, rl) {
     if (locked) releaseAxLock(lockOwner);
   }
 
+  const normalizeTitle = (t) =>
+    String(t || "")
+      .replace(/^Gemini\s*[-–—]\s*/, "")
+      .replace(/^(?:🔧|\[36\]|\[MCP\])\s*/i, "")
+      .trim();
+
   const timeoutSec = Math.max(15, Math.min(opts.timeoutSec || 240, 600));
   const beforeAssistCount = before.assistant_count || 0;
   const beforeLastText = (before.last_assistant_text || "").trim();
@@ -1067,12 +1073,23 @@ async function executePromptApp(opts, rl) {
   let stableTicks = 0;
   let finalReply = "";
   let finalTitle = sendRes.window_title || before.window_title || "";
+  let expectedNormTitle = isFresh ? "" : normalizeTitle(targetTitleClean || finalTitle);
   let timedOut = true;
 
   for (let sec = 1; sec <= timeoutSec; sec++) {
     await sleepMs(1000);
     const snap = runAx(["inspect"], null, 15_000);
     if (!snap.ok) continue;
+
+    // Never read another process's window switch or another chat's reply as ours!
+    if (snap.ui_lock_holder) continue;
+    const snapNorm = normalizeTitle(snap.window_title);
+    if (expectedNormTitle && snapNorm && snapNorm !== expectedNormTitle) {
+      continue;
+    }
+    if (!expectedNormTitle && isFresh && snapNorm && snapNorm !== "新对话" && snapNorm !== "New chat" && snapNorm !== "Gemini") {
+      expectedNormTitle = snapNorm;
+    }
 
     finalTitle = snap.window_title || finalTitle;
     if (snap.is_generating) sawGenerating = true;
