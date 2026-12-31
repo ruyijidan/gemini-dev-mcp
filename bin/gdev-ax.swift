@@ -64,7 +64,8 @@ let permissionButtonKeywords: [String] = [
 ]
 
 let permissionTextKeywords: [String] = [
-    "要允许 Gemini", "Allow Gemini to", "Let Gemini use"
+    "要允许 Gemini", "允许 Gemini", "是否允许", "允许使用", "允许调用", "允许运行", "允许执行",
+    "Allow Gemini", "Let Gemini", "Allow this", "wants to use", "wants to run"
 ]
 
 let excludedSendIds: Set<String> = [
