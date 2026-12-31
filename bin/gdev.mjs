@@ -975,50 +975,87 @@ async function askConfirmInteractive(rl, pending) {
   });
 }
 
+async function acquireAxLock(lockOwner, { ttlSec = 45, waitMs = 20_000 } = {}) {
+  const deadline = Date.now() + waitMs;
+  while (true) {
+    const res = runAx(["lock", "--owner", lockOwner, "--ttl", String(ttlSec)], null, 6000);
+    if (res.ok) return true;
+    // Older gdev-ax binary without lock subcommand: degrade gracefully
+    if (res.error === "unknown_command") return false;
+    if (res.blocked_by !== "ui_locked" || Date.now() >= deadline) {
+      throw new Error(`gdev-ax lock failed: ${res.blocked_by || res.error || "ui_locked"}${res.holder ? ` (holder=${res.holder})` : ""}`);
+    }
+    await sleepMs(450);
+  }
+}
+
+function releaseAxLock(lockOwner) {
+  runAx(["unlock", "--owner", lockOwner], null, 4000);
+}
+
 async function executePromptApp(opts, rl) {
   const approveMode = opts.alwaysAllow || opts.yolo ? "always" : "none";
+  const lockOwner = `gdev-cli-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
+  const locked = await acquireAxLock(lockOwner, { ttlSec: 45, waitMs: 20_000 });
+  const lockArgs = locked ? ["--lock-owner", lockOwner] : [];
 
-  if (opts.forceNew) {
-    const nc = runAx(["new-chat"]);
-    if (!nc.ok) throw new Error(`gdev-ax new-chat failed: ${nc.error || JSON.stringify(nc)}`);
-    await sleepMs(500);
-  }
-
-  if ((opts.mode && opts.mode !== "keep") || opts.thinking) {
-    const mArgs = ["set-model"];
-    if (opts.mode && opts.mode !== "keep") mArgs.push("--model", opts.mode);
-    if (opts.thinking && opts.mode !== "auto") mArgs.push("--thinking", opts.thinking);
-    const sm = runAx(mArgs);
-    if (!sm.ok) {
-      process.stderr.write(`[gdev app] 切换模型提示: ${sm.error || "failed"}\n`);
+  let before;
+  let sendRes;
+  let isFresh = false;
+  let targetTitleClean = "";
+  try {
+    if (opts.forceNew) {
+      const nc = runAx(["new-chat", ...lockArgs]);
+      if (!nc.ok) throw new Error(`gdev-ax new-chat failed: ${nc.blocked_by || nc.error || JSON.stringify(nc)}`);
+      await sleepMs(500);
     }
-  }
 
-  const before = runAx(["inspect"]);
-  if (!before.ok) {
-    throw new Error(`gdev-ax inspect failed: ${before.error || JSON.stringify(before)}`);
-  }
+    before = runAx(["inspect"]);
+    if (!before.ok) {
+      throw new Error(`gdev-ax inspect failed: ${before.error || JSON.stringify(before)}`);
+    }
 
-  const isFresh = (before.total_chat_rows || 0) === 0;
-  let promptToSend = opts.prompt;
-  if (
-    isFresh &&
-    !opts.noMention &&
-    opts.server &&
-    !promptToSend.trim().startsWith("@") &&
-    !promptToSend.toLowerCase().includes(opts.server.toLowerCase())
-  ) {
-    promptToSend = `请使用 ${opts.server} 完成以下任务：${promptToSend}`;
-  }
+    isFresh = (before.total_chat_rows || 0) === 0;
+    if (opts.forceNew && !isFresh) {
+      throw new Error(`gdev-ax new-chat did not land on an empty chat (window=${before.window_title || "-"}, rows=${before.total_chat_rows})`);
+    }
+    targetTitleClean = String(before.window_title || "").replace(/^Gemini\s*[-–—]\s*/, "").trim();
+    const targetGuardArgs = isFresh
+      ? ["--expect-empty"]
+      : (targetTitleClean && targetTitleClean !== "Gemini" ? ["--expect-title", targetTitleClean] : []);
 
-  const curModel = (before.model_desc || "").replace(/，选择模型$/, "") || opts.mode || "keep";
-  process.stderr.write(
-    `[gdev app${!opts.noMention && opts.server ? ` ${opts.server}` : ""} ${curModel}${isFresh ? " new" : ""}] 正在调用原生 Gemini.app...\n`
-  );
+    if ((opts.mode && opts.mode !== "keep") || opts.thinking) {
+      const mArgs = ["set-model", ...lockArgs, ...targetGuardArgs];
+      if (opts.mode && opts.mode !== "keep") mArgs.push("--model", opts.mode);
+      if (opts.thinking && opts.mode !== "auto") mArgs.push("--thinking", opts.thinking);
+      const sm = runAx(mArgs);
+      if (!sm.ok) {
+        process.stderr.write(`[gdev app] 切换模型提示: ${sm.blocked_by || sm.error || "failed"}\n`);
+      }
+    }
 
-  const sendRes = runAx(["send", "--message-stdin", "--clear"], promptToSend, 20_000);
-  if (!sendRes.ok) {
-    throw new Error(`gdev-ax send failed: ${sendRes.blocked_by || sendRes.error || JSON.stringify(sendRes)}`);
+    let promptToSend = opts.prompt;
+    if (
+      isFresh &&
+      !opts.noMention &&
+      opts.server &&
+      !promptToSend.trim().startsWith("@") &&
+      !promptToSend.toLowerCase().includes(opts.server.toLowerCase())
+    ) {
+      promptToSend = `请使用 ${opts.server} 完成以下任务：${promptToSend}`;
+    }
+
+    const curModel = (before.model_desc || "").replace(/，选择模型$/, "") || opts.mode || "keep";
+    process.stderr.write(
+      `[gdev app${!opts.noMention && opts.server ? ` ${opts.server}` : ""} ${curModel}${isFresh ? " new" : ""}] 正在调用原生 Gemini.app...\n`
+    );
+
+    sendRes = runAx(["send", "--message-stdin", "--clear", ...lockArgs, ...targetGuardArgs], promptToSend, 20_000);
+    if (!sendRes.ok) {
+      throw new Error(`gdev-ax send failed: ${sendRes.blocked_by || sendRes.error || JSON.stringify(sendRes)}`);
+    }
+  } finally {
+    if (locked) releaseAxLock(lockOwner);
   }
 
   const timeoutSec = Math.max(15, Math.min(opts.timeoutSec || 240, 600));

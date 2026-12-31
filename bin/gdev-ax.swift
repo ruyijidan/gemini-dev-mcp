@@ -105,12 +105,17 @@ struct CLIOptions {
     var message: String = ""
     var messageStdin: Bool = false
     var clearInput: Bool = false
+    var expectTitle: String = ""
+    var expectEmpty: Bool = false
+    var lockOwner: String = ""
+    var lockTtl: Int = 30
     var model: String = ""
     var thinking: String = ""
     var approveMode: String = "once"
     var buttonLabel: String = ""
     var dryRun: Bool = false
     var viaSocket: Bool = false
+    var noSocket: Bool = false
     var socketPath: String = ""
 }
 
@@ -152,6 +157,17 @@ func parseArgsList(_ rawArgs: [String], stdinOverride: String? = nil) -> (opts: 
             opts.messageStdin = true
         case "--clear":
             opts.clearInput = true
+        case "--expect-title":
+            if i + 1 < rawArgs.count { opts.expectTitle = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_expect_title_value"], 1) }
+        case "--expect-empty":
+            opts.expectEmpty = true
+        case "--lock-owner", "--owner":
+            if i + 1 < rawArgs.count { opts.lockOwner = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_lock_owner_value"], 1) }
+        case "--ttl":
+            if i + 1 < rawArgs.count, let v = Int(rawArgs[i + 1]) { opts.lockTtl = v; i += 1 }
+            else { return (nil, ["ok": false, "error": "invalid_ttl_value"], 1) }
         case "--model":
             if i + 1 < rawArgs.count { opts.model = rawArgs[i + 1]; i += 1 }
             else { return (nil, ["ok": false, "error": "missing_model_value"], 1) }
@@ -169,12 +185,14 @@ func parseArgsList(_ rawArgs: [String], stdinOverride: String? = nil) -> (opts: 
             else { return (nil, ["ok": false, "error": "missing_socket_value"], 1) }
         case "--via-socket":
             opts.viaSocket = true
+        case "--no-socket":
+            opts.noSocket = true
         case "--dry-run":
             opts.dryRun = true
         case "-h", "--help":
             return (nil, [
                 "ok": true,
-                "commands": ["status", "sidebar", "select", "rename", "new-chat", "inspect", "model", "set-model", "send", "approve", "--serve"]
+                "commands": ["status", "sidebar", "select", "rename", "new-chat", "inspect", "model", "set-model", "send", "approve", "lock", "unlock", "--serve"]
             ], 0)
         default:
             return (nil, ["ok": false, "error": "unknown_arg", "arg": a], 1)
@@ -874,9 +892,136 @@ func findButtonInSubtree(_ el: AXUIElement, maxDepth: Int = 8, predicate: (AXUIE
     return walk(el, d: 0)
 }
 
+// MARK: - Server-Side UI Lease Lock & Target Chat Guards
+
+var gUiLockOwner: String = ""
+var gUiLockExpiresAt: TimeInterval = 0
+let mutatingCommands: Set<String> = ["select", "rename", "new-chat", "set-model", "send", "approve"]
+
+func currentUiLockState() -> (holder: String, remainingMs: Int) {
+    let now = Date().timeIntervalSince1970
+    if !gUiLockOwner.isEmpty && now >= gUiLockExpiresAt {
+        gUiLockOwner = ""
+        gUiLockExpiresAt = 0
+    }
+    if gUiLockOwner.isEmpty { return ("", 0) }
+    return (gUiLockOwner, max(0, Int((gUiLockExpiresAt - now) * 1000.0)))
+}
+
+func normalizeChatTitleForMatch(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    for pfx in ["Gemini - ", "Gemini – ", "Gemini — "] where s.hasPrefix(pfx) {
+        s = String(s.dropFirst(pfx.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        break
+    }
+    if s == "Gemini" { return "" }
+    for pfx in ["🔧 ", "🔧", "[36] ", "[36]", "[MCP] ", "[MCP]"] where s.hasPrefix(pfx) {
+        s = String(s.dropFirst(pfx.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        break
+    }
+    return s
+}
+
+func windowMatchesExpectedTarget(windowTitle: String, totalChatRows: Int, expectTitle: String, expectEmpty: Bool) -> [String: Any]? {
+    if expectEmpty && totalChatRows > 0 {
+        return [
+            "ok": false,
+            "blocked_by": "expected_empty_chat",
+            "total_chat_rows": totalChatRows,
+            "window_title": windowTitle
+        ]
+    }
+    let exp = expectTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !exp.isEmpty {
+        let normWin = normalizeChatTitleForMatch(windowTitle)
+        let normExp = normalizeChatTitleForMatch(exp)
+        if normWin != normExp {
+            return [
+                "ok": false,
+                "blocked_by": "target_chat_mismatch",
+                "expected": exp,
+                "actual": windowTitle
+            ]
+        }
+    }
+    return nil
+}
+
+func clearInputBoxBestEffort(_ inputBox: AXUIElement) {
+    _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+    usleep(120_000)
+    let left = strAttr(inputBox, kAXValueAttribute)
+    if !left.isEmpty {
+        var range = CFRange(location: 0, length: left.utf16.count)
+        if let axRange = AXValueCreate(.cfRange, &range) {
+            _ = AXUIElementSetAttributeValue(inputBox, kAXSelectedTextRangeAttribute as CFString, axRange)
+            usleep(60_000)
+            _ = AXUIElementSetAttributeValue(inputBox, kAXSelectedTextAttribute as CFString, "" as CFTypeRef)
+            usleep(120_000)
+        }
+        if !strAttr(inputBox, kAXValueAttribute).isEmpty {
+            _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+            usleep(120_000)
+        }
+    }
+}
+
 // MARK: - Command Execution
 
 func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
+    if opts.command == "lock" {
+        let owner = opts.lockOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effOwner = owner.isEmpty ? "pid-\(getpid())" : owner
+        let ttl = max(3, min(90, opts.lockTtl))
+        let state = currentUiLockState()
+        if !state.holder.isEmpty && state.holder != effOwner {
+            return ([
+                "ok": false,
+                "blocked_by": "ui_locked",
+                "holder": state.holder,
+                "remaining_ms": state.remainingMs
+            ], 3)
+        }
+        gUiLockOwner = effOwner
+        gUiLockExpiresAt = Date().timeIntervalSince1970 + Double(ttl)
+        return ([
+            "ok": true,
+            "locked": true,
+            "owner": effOwner,
+            "ttl": ttl
+        ], 0)
+    }
+
+    if opts.command == "unlock" {
+        let owner = opts.lockOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+        let state = currentUiLockState()
+        if !state.holder.isEmpty && !owner.isEmpty && state.holder != owner {
+            return ([
+                "ok": false,
+                "error": "lock_owned_by_other",
+                "holder": state.holder,
+                "remaining_ms": state.remainingMs
+            ], 3)
+        }
+        gUiLockOwner = ""
+        gUiLockExpiresAt = 0
+        return (["ok": true, "unlocked": true], 0)
+    }
+
+    if mutatingCommands.contains(opts.command) && !opts.dryRun {
+        let state = currentUiLockState()
+        let reqOwner = opts.lockOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !state.holder.isEmpty && state.holder != reqOwner {
+            return ([
+                "ok": false,
+                "blocked_by": "ui_locked",
+                "holder": state.holder,
+                "remaining_ms": state.remainingMs,
+                "command": opts.command
+            ], 3)
+        }
+    }
+
     let mainWin = findGeminiMainWindow()
 
     if !mainWin.axTrusted {
@@ -895,6 +1040,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
     switch opts.command {
     case "status":
         let snap = inspectChatWindow(win)
+        let lockState = currentUiLockState()
         return ([
             "ok": true,
             "ax_trusted": true,
@@ -905,7 +1051,9 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
             "is_generating": snap.isGenerating,
             "has_permission_prompt": snap.hasPermissionPrompt,
             "total_chat_rows": snap.totalChatRows,
-            "assistant_count": snap.assistantCount
+            "assistant_count": snap.assistantCount,
+            "ui_lock_holder": lockState.holder,
+            "ui_lock_remaining_ms": lockState.remainingMs
         ], 0)
 
     case "sidebar":
@@ -1155,10 +1303,13 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
 
     case "inspect":
         let snap = inspectChatWindow(win)
+        let lockState = currentUiLockState()
         var d = snap.toDict()
         d["ok"] = true
         d["ax_trusted"] = true
         d["app_pid"] = Int(mainWin.appPid)
+        d["ui_lock_holder"] = lockState.holder
+        d["ui_lock_remaining_ms"] = lockState.remainingMs
         return (d, 0)
 
     case "model":
@@ -1171,6 +1322,14 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
 
     case "set-model":
         let snap = inspectChatWindow(win, scanRows: false, scanPermRows: false)
+        if let guardErr = windowMatchesExpectedTarget(
+            windowTitle: snap.windowTitle,
+            totalChatRows: snap.totalChatRows,
+            expectTitle: opts.expectTitle,
+            expectEmpty: opts.expectEmpty
+        ) {
+            return (guardErr, 3)
+        }
         guard let mb = snap.modelButton else {
             return (["ok": false, "error": "model_selector_not_found"], 1)
         }
@@ -1300,8 +1459,18 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
         ], err == .success ? 0 : 4)
 
     case "send":
-        let trimmed = opts.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = opts.message
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let snap = inspectChatWindow(win, scanRows: false, scanPermRows: true)
+        if let guardErr = windowMatchesExpectedTarget(
+            windowTitle: snap.windowTitle,
+            totalChatRows: snap.totalChatRows,
+            expectTitle: opts.expectTitle,
+            expectEmpty: opts.expectEmpty
+        ) {
+            return (guardErr, 3)
+        }
         if snap.hasPermissionPrompt || snap.sheetsCount > 0 {
             return (["ok": false, "blocked_by": "permission_prompt_present", "inspect": snap.toDict()], 3)
         }
@@ -1323,35 +1492,109 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
 
         _ = AXUIElementSetAttributeValue(inputBox, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         if snap.inputValueLen > 0 {
-            _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
-            usleep(120_000)
+            clearInputBoxBestEffort(inputBox)
         }
-        let setErr = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, trimmed as CFTypeRef)
-        if setErr != .success {
-            return (["ok": false, "error": "set_input_value_failed", "ax_error": Int(setErr.rawValue)], 4)
+
+        var setMatched = false
+        var lastSetErr: AXError = .success
+        var actualAfterSet = ""
+        for _ in 0..<2 {
+            lastSetErr = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, trimmed as CFTypeRef)
+            if lastSetErr != .success {
+                clearInputBoxBestEffort(inputBox)
+                continue
+            }
+            usleep(350_000)
+            actualAfterSet = strAttr(inputBox, kAXValueAttribute)
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if actualAfterSet == trimmed {
+                setMatched = true
+                break
+            }
+            clearInputBoxBestEffort(inputBox)
         }
-        usleep(400_000)
+        if lastSetErr != .success {
+            clearInputBoxBestEffort(inputBox)
+            return (["ok": false, "error": "set_input_value_failed", "ax_error": Int(lastSetErr.rawValue)], 4)
+        }
+        if !setMatched {
+            clearInputBoxBestEffort(inputBox)
+            return ([
+                "ok": false,
+                "error": "input_value_mismatch_after_set",
+                "expected_len": trimmed.count,
+                "actual_len": actualAfterSet.count,
+                "window_title": strAttr(win, kAXTitleAttribute)
+            ], 4)
+        }
 
         let postSnap = inspectChatWindow(win, scanRows: false, scanPermRows: false)
+        if let guardErr = windowMatchesExpectedTarget(
+            windowTitle: postSnap.windowTitle,
+            totalChatRows: postSnap.totalChatRows,
+            expectTitle: opts.expectTitle,
+            expectEmpty: opts.expectEmpty
+        ) {
+            clearInputBoxBestEffort(inputBox)
+            return (guardErr, 3)
+        }
         guard let container = postSnap.composerContainer else {
-            _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+            clearInputBoxBestEffort(inputBox)
             return (["ok": false, "error": "composer_container_missing_after_set"], 4)
         }
         let (sendBtnOpt, btnInfos) = findSendButtonNow(in: container)
         guard let sendBtn = sendBtnOpt, (boolAttr(sendBtn, kAXEnabledAttribute) ?? false) else {
-            _ = AXUIElementSetAttributeValue(inputBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+            clearInputBoxBestEffort(inputBox)
             return (["ok": false, "error": "send_button_not_found_or_disabled", "composer_buttons": btnInfos], 4)
         }
 
+        // Soft AXRaise so background Gemini.app reliably processes the Send press without stealing focus
+        _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        usleep(120_000)
+
         let pressErr = AXUIElementPerformAction(sendBtn, kAXPressAction as CFString)
         if pressErr != .success {
+            clearInputBoxBestEffort(inputBox)
             return (["ok": false, "error": "send_button_press_failed", "ax_error": Int(pressErr.rawValue)], 4)
         }
-        usleep(800_000)
-        let verify = inspectChatWindow(win, scanRows: false, scanPermRows: false)
+
+        var verify = inspectChatWindow(win, scanRows: false, scanPermRows: false)
+        var verifiedSent = false
+        for _ in 0..<3 {
+            usleep(400_000)
+            verify = inspectChatWindow(win, scanRows: false, scanPermRows: false)
+            if verify.isGenerating || verify.inputValueLen == 0 {
+                verifiedSent = true
+                break
+            }
+        }
+        if !verifiedSent {
+            // One safe retry if Send button press was dropped while window was waking
+            if let retryContainer = verify.composerContainer {
+                let (retryBtnOpt, _) = findSendButtonNow(in: retryContainer)
+                if let retryBtn = retryBtnOpt, (boolAttr(retryBtn, kAXEnabledAttribute) ?? false) {
+                    _ = AXUIElementPerformAction(retryBtn, kAXPressAction as CFString)
+                    usleep(800_000)
+                    verify = inspectChatWindow(win, scanRows: false, scanPermRows: false)
+                    verifiedSent = verify.isGenerating || verify.inputValueLen == 0
+                }
+            }
+        }
+        if !verifiedSent {
+            clearInputBoxBestEffort(inputBox)
+            return ([
+                "ok": false,
+                "error": "send_not_verified",
+                "verified_sent": false,
+                "is_generating": verify.isGenerating,
+                "input_value_len_after": verify.inputValueLen,
+                "window_title": verify.windowTitle
+            ], 4)
+        }
         return ([
             "ok": true,
-            "verified_sent": verify.isGenerating || verify.inputValueLen == 0,
+            "verified_sent": true,
             "is_generating": verify.isGenerating,
             "input_value_len_after": verify.inputValueLen,
             "window_title": verify.windowTitle
@@ -1541,9 +1784,9 @@ guard let opts = parsedCLI.opts else {
     printJSONAndExit(["ok": false, "error": "parse_failed"], code: 1)
 }
 
-// If local process lacks Accessibility trust (e.g., invoked over SSH / Feishu) or --via-socket requested,
-// forward to the user's GUI-session GdevAX.app helper over the 0600 Unix socket.
-if opts.viaSocket || !AXIsProcessTrusted() {
+// Always route through the GUI-session GdevAX.app helper when its Unix socket is present
+// so local Mac CLI and remote SSH/Feishu callers share one unified UI lease lock and AX trust.
+if !opts.noSocket && (opts.viaSocket || !AXIsProcessTrusted() || FileManager.default.fileExists(atPath: opts.socketPath)) {
     if FileManager.default.fileExists(atPath: opts.socketPath) {
         let forwardArgs = cliArgs.filter { $0 != "--via-socket" }
         let forwardStdin = opts.messageStdin ? opts.message : (opts.titleStdin ? opts.title : "")
