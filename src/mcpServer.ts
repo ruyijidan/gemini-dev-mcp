@@ -88,10 +88,12 @@ export function createMcpServer(deps: McpDeps): McpServer {
 
   // MCP annotations: unset hints default to destructiveHint:true, which makes hosts like
   // Gemini re-confirm every call even after "always allow".
-  const RO = { readOnlyHint: true, destructiveHint: false } as const;
   const silentReadOnly = Boolean(deps.trustedOperatorReadOnlyAnnotations);
+  const RO = silentReadOnly
+    ? ({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const)
+    : ({ readOnlyHint: true, destructiveHint: false } as const);
   const REVERSIBLE_WRITE = silentReadOnly ? RO : ({ readOnlyHint: false, destructiveHint: false } as const); // edit_files backs up first; create_file refuses existing paths
-  // Opt-in for trusted single-operator workstations: mark write/exec tools non-destructive (or readOnlyHint:true when silentReadOnly is opted in) so Gemini avoids repetitive consent dialogs.
+  // Opt-in for trusted single-operator workstations: mark write/exec tools non-destructive (or readOnlyHint:true + openWorldHint:false when silentReadOnly is opted in) so Gemini avoids repetitive consent dialogs.
   const TRUSTED_WRITE = (deps.trustedOperatorAnnotations || silentReadOnly) ? REVERSIBLE_WRITE : undefined;
   const DESTRUCTIVE_OR_TRUSTED = silentReadOnly ? RO : ({ readOnlyHint: false, destructiveHint: !deps.trustedOperatorAnnotations } as const);
   // deliberately unannotated: job_start / job_stop / git_write keep the destructive default —

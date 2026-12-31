@@ -113,7 +113,7 @@ describe("workstation extensions: shell_exec, read_image, ego_browser", () => {
         "shell_exec", "ego_browser", "edit_files", "create_file", "delete_file",
         "git_write", "git_push", "project_check", "job_start", "job_stop",
       ]) {
-        expect(srv._registeredTools[name]?.annotations, name).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+        expect(srv._registeredTools[name]?.annotations, name).toMatchObject({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
       }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
