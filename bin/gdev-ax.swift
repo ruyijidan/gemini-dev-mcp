@@ -1044,20 +1044,78 @@ func autoApproveStatusDict() -> [String: Any] {
     ]
 }
 
-func maybeRunLocalAutoApprove() {
-    guard gAutoApproveEnabled && !gAutoApproveServer.isEmpty else { return }
-    guard currentUiLockState().holder.isEmpty else { return }
-    let now = Date().timeIntervalSince1970
-    if now < gAutoApproveBackoffUntil { return }
-    if gLastAutoApproveAt > 0 && (now - gLastAutoApproveAt) < 1.2 { return }
+func findChatRowsFast(in win: AXUIElement) -> [AXUIElement] {
+    var visited = 0
+    var foundRows: [AXUIElement] = []
+    func walk(_ el: AXUIElement, depth: Int) {
+        if depth > 10 || visited > 180 || !foundRows.isEmpty { return }
+        visited += 1
+        let role = strAttr(el, kAXRoleAttribute)
+        if role == "AXOutline" || role == "AXSheet" || role == "AXDialog" || role == "AXPopover" { return }
+        let kids = children(of: el)
+        if !kids.isEmpty {
+            let rows = kids.filter {
+                strAttr($0, kAXRoleAttribute) == "AXRow" && strAttr($0, kAXSubroleAttribute) == "AXTableRow"
+            }
+            if !rows.isEmpty {
+                foundRows = rows
+                return
+            }
+        }
+        for k in kids {
+            if !foundRows.isEmpty || visited > 180 { break }
+            walk(k, depth: depth + 1)
+        }
+    }
+    walk(win, depth: 0)
+    return foundRows
+}
 
-    let mainWin = findGeminiMainWindow()
-    guard mainWin.axTrusted, let win = mainWin.window else { return }
-    let snap = inspectChatWindow(win, scanRows: false, tailRows: 0, scanPermRows: true, permTailRows: 2)
+func fastInspectPermissions(_ win: AXUIElement) -> ChatSnapshot {
+    var snap = ChatSnapshot()
+    snap.windowTitle = strAttr(win, kAXTitleAttribute)
+    var permMatches: [PermMatch] = []
+    var permTexts: [String] = []
+    var seenPerm = Set<String>()
+
+    if let sheets = copyAttr(win, "AXSheets") as? [AXUIElement], !sheets.isEmpty {
+        snap.sheetsCount = sheets.count
+        for s in sheets {
+            var v = 0
+            scanPermissions(in: s, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true, visited: &v, maxVisited: 200)
+        }
+    }
+    let chatRows = findChatRowsFast(in: win)
+    snap.totalChatRows = chatRows.count
+    for row in chatRows.suffix(2) {
+        var v = 0
+        scanPermissions(in: row, inModal: false, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true, visited: &v, maxVisited: 220)
+    }
+    snap.permissionMatches = permMatches
+    snap.permissionTexts = permTexts
+    snap.hasPermissionPrompt = (snap.sheetsCount > 0 || !permMatches.isEmpty)
+    return snap
+}
+
+func autoApproveAllowedUnderCurrentLock() -> Bool {
+    let holder = currentUiLockState().holder
+    if holder.isEmpty { return true }
+    // Allow local auto-approve while relay monitorTick holds read-only lock,
+    // while still yielding to explicit CLI/test locks (e.g. gdev-cli, ab-perm-test).
+    return holder.hasPrefix("gdev36-relay-")
+}
+
+@discardableResult
+func tryAutoApproveSnapshot(_ snap: ChatSnapshot) -> Bool {
+    guard gAutoApproveEnabled && !gAutoApproveServer.isEmpty else { return false }
+    guard autoApproveAllowedUnderCurrentLock() else { return false }
+    let now = Date().timeIntervalSince1970
+    if now < gAutoApproveBackoffUntil { return false }
+    if gLastAutoApproveAt > 0 && (now - gLastAutoApproveAt) < 0.8 { return false }
     guard snap.hasPermissionPrompt && !snap.permissionMatches.isEmpty else {
         gAutoApproveSameSigStreak = 0
         gAutoApproveLastSig = ""
-        return
+        return false
     }
     let decision = evaluateAutoApproveCandidate(
         windowTitle: snap.windowTitle,
@@ -1066,7 +1124,7 @@ func maybeRunLocalAutoApprove() {
         permissionMatches: snap.permissionMatches,
         serverName: gAutoApproveServer
     )
-    guard decision.trusted, let btn = decision.button else { return }
+    guard decision.trusted, let btn = decision.button else { return false }
 
     let sig = "\(snap.windowTitle)|\(snap.permissionTexts.joined(separator: ";"))|\(btn.label)"
     if sig == gAutoApproveLastSig {
@@ -1075,7 +1133,7 @@ func maybeRunLocalAutoApprove() {
             gAutoApproveBackoffUntil = now + 15.0
             fputs("[gdev-ax auto-approve] backoff 15s repeated prompt: \(sig)\n", stderr)
             fflush(stderr)
-            return
+            return false
         }
     } else {
         gAutoApproveLastSig = sig
@@ -1089,12 +1147,28 @@ func maybeRunLocalAutoApprove() {
         gLastAutoApproveTool = decision.tool
         gLastAutoApproveLabel = btn.label
         gLastAutoApproveWindow = snap.windowTitle
-        fputs("[gdev-ax auto-approve] #\(gAutoApproveCount) reason=\(decision.reason) window=\"\(snap.windowTitle)\" tool=\"\(decision.tool)\" pressed=\"\(btn.label)\"\n", stderr)
+        let tsStr = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: now))
+        fputs("[\(tsStr)] [gdev-ax auto-approve] #\(gAutoApproveCount) reason=\(decision.reason) window=\"\(snap.windowTitle)\" tool=\"\(decision.tool)\" pressed=\"\(btn.label)\"\n", stderr)
         fflush(stderr)
+        return true
     } else {
         fputs("[gdev-ax auto-approve] press failed err=\(err.rawValue) window=\"\(snap.windowTitle)\" label=\"\(btn.label)\"\n", stderr)
         fflush(stderr)
+        return false
     }
+}
+
+func maybeRunLocalAutoApprove() {
+    guard gAutoApproveEnabled && !gAutoApproveServer.isEmpty else { return }
+    guard autoApproveAllowedUnderCurrentLock() else { return }
+    let now = Date().timeIntervalSince1970
+    if now < gAutoApproveBackoffUntil { return }
+    if gLastAutoApproveAt > 0 && (now - gLastAutoApproveAt) < 0.8 { return }
+
+    let mainWin = findGeminiMainWindow()
+    guard mainWin.axTrusted, let win = mainWin.window else { return }
+    let snap = fastInspectPermissions(win)
+    _ = tryAutoApproveSnapshot(snap)
 }
 
 func currentUiLockState() -> (holder: String, remainingMs: Int) {
@@ -1260,6 +1334,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
     switch opts.command {
     case "status":
         let snap = inspectChatWindow(win)
+        let autoApprovedNow = tryAutoApproveSnapshot(snap)
         let lockState = currentUiLockState()
         return ([
             "ok": true,
@@ -1269,7 +1344,7 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
             "window_title": snap.windowTitle,
             "model_desc": snap.modelDesc,
             "is_generating": snap.isGenerating,
-            "has_permission_prompt": snap.hasPermissionPrompt,
+            "has_permission_prompt": autoApprovedNow ? false : snap.hasPermissionPrompt,
             "total_chat_rows": snap.totalChatRows,
             "assistant_count": snap.assistantCount,
             "ui_lock_holder": lockState.holder,
@@ -2016,6 +2091,14 @@ func runSocketServer(path: String, autoApproveServer: String = "", autoApproveIn
         let out = jsonString(["exit_code": Int(exitCode), "result": respDict]) + "\n"
         writeAll(fd: client, data: Data(out.utf8))
         Darwin.close(client)
+
+        if gAutoApproveEnabled {
+            let now = Date().timeIntervalSince1970
+            if (now - lastAutoApprovePollAt) >= Double(gAutoApproveIntervalMs) / 1000.0 {
+                lastAutoApprovePollAt = now
+                maybeRunLocalAutoApprove()
+            }
+        }
     }
 }
 
