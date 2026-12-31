@@ -256,6 +256,47 @@ func isSendButton(_ el: AXUIElement) -> Bool {
     return false
 }
 
+func isDenyPermissionLabel(_ label: String) -> Bool {
+    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = trimmed.lowercased()
+    return trimmed.contains("不允许")
+        || trimmed.contains("拒绝")
+        || trimmed.contains("取消")
+        || lower.contains("don't allow")
+        || lower.contains("dont allow")
+        || lower.contains("do not allow")
+        || lower.contains("disallow")
+        || lower.contains("deny")
+        || lower.contains("reject")
+        || lower.contains("cancel")
+}
+
+func pickPermissionButton(from matches: [PermMatch], mode: String, buttonLabel: String) -> PermMatch? {
+    if !buttonLabel.isEmpty {
+        if let exact = matches.first(where: { $0.label == buttonLabel }) {
+            return exact
+        }
+        let wantDeny = isDenyPermissionLabel(buttonLabel)
+        let pool = wantDeny ? matches : matches.filter { !isDenyPermissionLabel($0.label) }
+        return pool.first(where: { $0.label.contains(buttonLabel) })
+    }
+    let allowMatches = matches.filter { !isDenyPermissionLabel($0.label) }
+    switch mode.lowercased() {
+    case "always":
+        return allowMatches.first(where: { $0.label.contains("始终允许") || $0.label.lowercased().contains("always allow") })
+            ?? allowMatches.first(where: { $0.label.contains("在此对话中允许") || $0.label.lowercased().contains("this chat") })
+            ?? allowMatches.first(where: { $0.label == "允许" || $0.label.lowercased() == "allow" })
+            ?? allowMatches.first(where: { $0.label == "允许一次" || $0.label.lowercased() == "allow once" })
+            ?? allowMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
+    case "deny", "reject", "none":
+        return matches.first(where: { isDenyPermissionLabel($0.label) })
+    default:
+        return allowMatches.first(where: { $0.label == "允许一次" || $0.label.lowercased() == "allow once" })
+            ?? allowMatches.first(where: { $0.label == "允许" || $0.label.lowercased() == "allow" })
+            ?? allowMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
+    }
+}
+
 func isPermissionButton(_ el: AXUIElement, inModal: Bool) -> Bool {
     guard strAttr(el, kAXRoleAttribute) == "AXButton" else { return false }
     guard (boolAttr(el, kAXEnabledAttribute) ?? false) else { return false }
@@ -1234,23 +1275,11 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
         guard !snap.permissionMatches.isEmpty else {
             return (["ok": false, "error": "no_permission_buttons"], 1)
         }
-        let picked: PermMatch? = {
-            if !opts.buttonLabel.isEmpty {
-                return snap.permissionMatches.first(where: { $0.label == opts.buttonLabel || $0.label.contains(opts.buttonLabel) })
-            }
-            switch opts.approveMode.lowercased() {
-            case "always":
-                return snap.permissionMatches.first(where: { $0.label.contains("始终允许") || $0.label.lowercased().contains("always allow") })
-                    ?? snap.permissionMatches.first(where: { $0.label.contains("在此对话中允许") || $0.label.lowercased().contains("this chat") })
-                    ?? snap.permissionMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
-            case "deny", "reject", "none":
-                return snap.permissionMatches.first(where: { $0.label.contains("不允许") || $0.label.contains("拒绝") || $0.label.lowercased().contains("don't allow") || $0.label.lowercased().contains("deny") })
-            default:
-                return snap.permissionMatches.first(where: { $0.label == "允许一次" || $0.label.lowercased() == "allow once" })
-                    ?? snap.permissionMatches.first(where: { $0.label == "允许" || $0.label.lowercased() == "allow" })
-                    ?? snap.permissionMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
-            }
-        }()
+        let picked = pickPermissionButton(
+            from: snap.permissionMatches,
+            mode: opts.approveMode,
+            buttonLabel: opts.buttonLabel
+        )
         guard let p = picked else {
             return ([
                 "ok": false,
