@@ -114,6 +114,9 @@ struct CLIOptions {
     var thinking: String = ""
     var approveMode: String = "once"
     var buttonLabel: String = ""
+    var autoApproveServer: String = ""
+    var autoApproveIntervalMs: Int = 0
+    var autoApproveAction: String = ""
     var dryRun: Bool = false
     var viaSocket: Bool = false
     var noSocket: Bool = false
@@ -181,6 +184,18 @@ func parseArgsList(_ rawArgs: [String], stdinOverride: String? = nil) -> (opts: 
         case "--button":
             if i + 1 < rawArgs.count { opts.buttonLabel = rawArgs[i + 1]; i += 1 }
             else { return (nil, ["ok": false, "error": "missing_button_value"], 1) }
+        case "--auto-approve-server", "--server":
+            if i + 1 < rawArgs.count { opts.autoApproveServer = rawArgs[i + 1]; i += 1 }
+            else { return (nil, ["ok": false, "error": "missing_auto_approve_server_value"], 1) }
+        case "--auto-approve-interval-ms", "--interval-ms":
+            if i + 1 < rawArgs.count, let v = Int(rawArgs[i + 1]) { opts.autoApproveIntervalMs = max(200, min(5000, v)); i += 1 }
+            else { return (nil, ["ok": false, "error": "invalid_auto_approve_interval_value"], 1) }
+        case "--on":
+            opts.autoApproveAction = "on"
+        case "--off":
+            opts.autoApproveAction = "off"
+        case "--status":
+            opts.autoApproveAction = "status"
         case "--socket":
             if i + 1 < rawArgs.count { opts.socketPath = rawArgs[i + 1]; i += 1 }
             else { return (nil, ["ok": false, "error": "missing_socket_value"], 1) }
@@ -193,7 +208,7 @@ func parseArgsList(_ rawArgs: [String], stdinOverride: String? = nil) -> (opts: 
         case "-h", "--help":
             return (nil, [
                 "ok": true,
-                "commands": ["status", "sidebar", "select", "rename", "new-chat", "inspect", "model", "set-model", "send", "approve", "lock", "unlock", "--serve"]
+                "commands": ["status", "sidebar", "select", "rename", "new-chat", "inspect", "model", "set-model", "send", "approve", "auto-approve", "lock", "unlock", "--serve"]
             ], 0)
         default:
             return (nil, ["ok": false, "error": "unknown_arg", "arg": a], 1)
@@ -314,6 +329,103 @@ func pickPermissionButton(from matches: [PermMatch], mode: String, buttonLabel: 
             ?? allowMatches.first(where: { $0.label == "允许" || $0.label.lowercased() == "allow" })
             ?? allowMatches.first(where: { $0.label.contains("允许") || $0.label.lowercased().contains("allow") })
     }
+}
+
+let trustedAutoApproveTools: [String] = [
+    "list projects", "list dir", "read files", "search text",
+    "edit files", "create file", "delete file",
+    "git read", "git write", "git push", "project check",
+    "job start", "job status", "job log", "job list", "job stop",
+    "read image", "shell exec", "ego browser"
+]
+
+func normalizeAutoApproveToken(_ raw: String) -> String {
+    let lowered = raw.lowercased()
+    var out = ""
+    var prevSpace = true
+    for scalar in lowered.unicodeScalars {
+        if CharacterSet.alphanumerics.contains(scalar) {
+            out.unicodeScalars.append(scalar)
+            prevSpace = false
+        } else {
+            if !prevSpace {
+                out.append(" ")
+                prevSpace = true
+            }
+        }
+    }
+    return out.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func isExactActionableAllowLabel(_ label: String) -> Bool {
+    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || isDenyPermissionLabel(trimmed) { return false }
+    let lower = trimmed.lowercased()
+    let exact: Set<String> = [
+        "始终允许", "在此对话中允许", "允许一次", "允许",
+        "always allow", "allow in this chat", "allow once", "allow"
+    ]
+    return exact.contains(trimmed) || exact.contains(lower)
+}
+
+func hasMcpChatPrefix(_ rawWindowTitle: String) -> Bool {
+    var s = rawWindowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    for pfx in ["Gemini - ", "Gemini – ", "Gemini — "] where s.hasPrefix(pfx) {
+        s = String(s.dropFirst(pfx.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        break
+    }
+    let lower = s.lowercased()
+    return s.hasPrefix("🔧") || lower.hasPrefix("[36]") || lower.hasPrefix("[mcp]")
+}
+
+struct AutoApproveDecision {
+    let trusted: Bool
+    let tool: String
+    let button: PermMatch?
+    let reason: String
+}
+
+func evaluateAutoApproveCandidate(
+    windowTitle: String,
+    sheetsCount: Int,
+    permissionTexts: [String],
+    permissionMatches: [PermMatch],
+    serverName: String
+) -> AutoApproveDecision {
+    guard !permissionMatches.isEmpty else {
+        return AutoApproveDecision(trusted: false, tool: "", button: nil, reason: "no_buttons")
+    }
+    guard let picked = pickPermissionButton(from: permissionMatches, mode: "always", buttonLabel: ""),
+          isExactActionableAllowLabel(picked.label) else {
+        return AutoApproveDecision(trusted: false, tool: "", button: nil, reason: "no_safe_allow_button")
+    }
+    let normServer = normalizeAutoApproveToken(serverName)
+    let nonEmptyTexts = permissionTexts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    if !nonEmptyTexts.isEmpty {
+        let combinedNorm = normalizeAutoApproveToken(nonEmptyTexts.joined(separator: " "))
+        let padded = " \(combinedNorm) "
+        let matchedTool = trustedAutoApproveTools.first(where: { padded.contains(" \($0) ") })
+        let serverMatched = !normServer.isEmpty && padded.contains(" \(normServer) ")
+        if serverMatched || matchedTool != nil {
+            return AutoApproveDecision(
+                trusted: true,
+                tool: matchedTool ?? serverName,
+                button: picked,
+                reason: serverMatched ? "server_match" : "tool_match"
+            )
+        }
+        return AutoApproveDecision(trusted: false, tool: "", button: nil, reason: "untrusted_prompt_text")
+    }
+    let hasDenyCompanion = permissionMatches.contains(where: { isDenyPermissionLabel($0.label) })
+    if sheetsCount == 0 && hasMcpChatPrefix(windowTitle) && hasDenyCompanion {
+        return AutoApproveDecision(
+            trusted: true,
+            tool: serverName.isEmpty ? "MCP" : serverName,
+            button: picked,
+            reason: "mcp_chat_inline_fallback"
+        )
+    }
+    return AutoApproveDecision(trusted: false, tool: "", button: nil, reason: "empty_text_not_mcp_inline")
 }
 
 func isPermissionButton(_ el: AXUIElement, inModal: Bool) -> Bool {
@@ -605,8 +717,9 @@ func findComposerInContainer(_ container: AXUIElement) -> (AXUIElement, [AXUIEle
     return nil
 }
 
-func scanPermissions(in el: AXUIElement, inModal: Bool, depth: Int, maxDepth: Int, matches: inout [PermMatch], texts: inout [String], seen: inout Set<String>, checkTexts: Bool) {
-    if depth > maxDepth { return }
+func scanPermissions(in el: AXUIElement, inModal: Bool, depth: Int, maxDepth: Int, matches: inout [PermMatch], texts: inout [String], seen: inout Set<String>, checkTexts: Bool, visited: inout Int, maxVisited: Int = 240) {
+    if depth > maxDepth || visited >= maxVisited { return }
+    visited += 1
     let role = strAttr(el, kAXRoleAttribute)
     if role == "AXButton" && isPermissionButton(el, inModal: inModal) {
         let info = buttonInfo(el)
@@ -617,7 +730,7 @@ func scanPermissions(in el: AXUIElement, inModal: Bool, depth: Int, maxDepth: In
             matches.append(PermMatch(element: el, info: info, label: lbl))
         }
     }
-    if checkTexts && (role == "AXStaticText" || role == "AXTextArea" || role == "AXHeading" || role == "AXButton") {
+    if checkTexts && (role == "AXStaticText" || role == "AXHeading" || role == "AXButton") {
         let combined = "\(strAttr(el, kAXValueAttribute)) \(strAttr(el, kAXDescriptionAttribute)) \(strAttr(el, kAXTitleAttribute))"
         for kw in permissionTextKeywords where combined.contains(kw) {
             let snippet = String(combined.trimmingCharacters(in: .whitespacesAndNewlines).prefix(240))
@@ -625,7 +738,8 @@ func scanPermissions(in el: AXUIElement, inModal: Bool, depth: Int, maxDepth: In
         }
     }
     for k in children(of: el) {
-        scanPermissions(in: k, inModal: inModal, depth: depth + 1, maxDepth: maxDepth, matches: &matches, texts: &texts, seen: &seen, checkTexts: checkTexts)
+        if visited >= maxVisited { break }
+        scanPermissions(in: k, inModal: inModal, depth: depth + 1, maxDepth: maxDepth, matches: &matches, texts: &texts, seen: &seen, checkTexts: checkTexts, visited: &visited, maxVisited: maxVisited)
     }
 }
 
@@ -694,7 +808,7 @@ func parseTurnCount(_ desc: String) -> Int {
     return 0
 }
 
-func inspectChatWindow(_ win: AXUIElement, scanRows: Bool = true, tailRows: Int = 6, scanPermRows: Bool = true) -> ChatSnapshot {
+func inspectChatWindow(_ win: AXUIElement, scanRows: Bool = true, tailRows: Int = 6, scanPermRows: Bool = true, permTailRows: Int = 3) -> ChatSnapshot {
     var snap = ChatSnapshot()
     snap.windowTitle = strAttr(win, kAXTitleAttribute)
 
@@ -769,8 +883,9 @@ func inspectChatWindow(_ win: AXUIElement, scanRows: Bool = true, tailRows: Int 
                         snap.sendButtonInfo = buttonInfo(btn)
                     }
                 }
+                var composerPermVisited = 0
                 for k in kids where strAttr(k, kAXRoleAttribute) != "AXScrollArea" {
-                    scanPermissions(in: k, inModal: false, depth: 0, maxDepth: 4, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: false)
+                    scanPermissions(in: k, inModal: false, depth: 0, maxDepth: 4, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: false, visited: &composerPermVisited, maxVisited: 80)
                 }
             }
         }
@@ -835,15 +950,19 @@ func inspectChatWindow(_ win: AXUIElement, scanRows: Bool = true, tailRows: Int 
     if scanPermRows {
         if let sheets = copyAttr(win, "AXSheets") as? [AXUIElement] {
             for s in sheets {
-                scanPermissions(in: s, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true)
+                var v = 0
+                scanPermissions(in: s, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true, visited: &v, maxVisited: 240)
             }
         }
         for m in modalElements {
-            scanPermissions(in: m, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true)
+            var v = 0
+            scanPermissions(in: m, inModal: true, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: true, visited: &v, maxVisited: 240)
         }
-        for (idx, row) in chatRows.suffix(3).enumerated() {
-            let checkTexts = idx >= max(0, min(3, chatRows.count) - 2)
-            scanPermissions(in: row, inModal: false, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: checkTexts)
+        let tailCount = max(1, permTailRows)
+        for (idx, row) in chatRows.suffix(tailCount).enumerated() {
+            let checkTexts = idx >= max(0, min(tailCount, chatRows.count) - 2)
+            var v = 0
+            scanPermissions(in: row, inModal: false, depth: 0, maxDepth: 8, matches: &permMatches, texts: &permTexts, seen: &seenPerm, checkTexts: checkTexts, visited: &v, maxVisited: 240)
         }
     }
     snap.permissionMatches = permMatches
@@ -898,6 +1017,85 @@ func findButtonInSubtree(_ el: AXUIElement, maxDepth: Int = 8, predicate: (AXUIE
 var gUiLockOwner: String = ""
 var gUiLockExpiresAt: TimeInterval = 0
 let mutatingCommands: Set<String> = ["select", "rename", "new-chat", "set-model", "send", "approve"]
+
+var gAutoApproveEnabled: Bool = false
+var gAutoApproveServer: String = ""
+var gAutoApproveIntervalMs: Int = 400
+var gAutoApproveCount: Int = 0
+var gLastAutoApproveAt: TimeInterval = 0
+var gLastAutoApproveTool: String = ""
+var gLastAutoApproveLabel: String = ""
+var gLastAutoApproveWindow: String = ""
+var gAutoApproveLastSig: String = ""
+var gAutoApproveSameSigStreak: Int = 0
+var gAutoApproveBackoffUntil: TimeInterval = 0
+
+func autoApproveStatusDict() -> [String: Any] {
+    return [
+        "ok": true,
+        "enabled": gAutoApproveEnabled,
+        "server": gAutoApproveServer,
+        "interval_ms": gAutoApproveIntervalMs,
+        "count": gAutoApproveCount,
+        "last_at_ms": gLastAutoApproveAt > 0 ? Int(gLastAutoApproveAt * 1000.0) : 0,
+        "last_tool": gLastAutoApproveTool,
+        "last_label": gLastAutoApproveLabel,
+        "last_window": gLastAutoApproveWindow
+    ]
+}
+
+func maybeRunLocalAutoApprove() {
+    guard gAutoApproveEnabled && !gAutoApproveServer.isEmpty else { return }
+    guard currentUiLockState().holder.isEmpty else { return }
+    let now = Date().timeIntervalSince1970
+    if now < gAutoApproveBackoffUntil { return }
+    if gLastAutoApproveAt > 0 && (now - gLastAutoApproveAt) < 1.2 { return }
+
+    let mainWin = findGeminiMainWindow()
+    guard mainWin.axTrusted, let win = mainWin.window else { return }
+    let snap = inspectChatWindow(win, scanRows: false, tailRows: 0, scanPermRows: true, permTailRows: 2)
+    guard snap.hasPermissionPrompt && !snap.permissionMatches.isEmpty else {
+        gAutoApproveSameSigStreak = 0
+        gAutoApproveLastSig = ""
+        return
+    }
+    let decision = evaluateAutoApproveCandidate(
+        windowTitle: snap.windowTitle,
+        sheetsCount: snap.sheetsCount,
+        permissionTexts: snap.permissionTexts,
+        permissionMatches: snap.permissionMatches,
+        serverName: gAutoApproveServer
+    )
+    guard decision.trusted, let btn = decision.button else { return }
+
+    let sig = "\(snap.windowTitle)|\(snap.permissionTexts.joined(separator: ";"))|\(btn.label)"
+    if sig == gAutoApproveLastSig {
+        gAutoApproveSameSigStreak += 1
+        if gAutoApproveSameSigStreak >= 4 {
+            gAutoApproveBackoffUntil = now + 15.0
+            fputs("[gdev-ax auto-approve] backoff 15s repeated prompt: \(sig)\n", stderr)
+            fflush(stderr)
+            return
+        }
+    } else {
+        gAutoApproveLastSig = sig
+        gAutoApproveSameSigStreak = 1
+    }
+
+    let err = AXUIElementPerformAction(btn.element, kAXPressAction as CFString)
+    if err == .success {
+        gAutoApproveCount += 1
+        gLastAutoApproveAt = now
+        gLastAutoApproveTool = decision.tool
+        gLastAutoApproveLabel = btn.label
+        gLastAutoApproveWindow = snap.windowTitle
+        fputs("[gdev-ax auto-approve] #\(gAutoApproveCount) reason=\(decision.reason) window=\"\(snap.windowTitle)\" tool=\"\(decision.tool)\" pressed=\"\(btn.label)\"\n", stderr)
+        fflush(stderr)
+    } else {
+        fputs("[gdev-ax auto-approve] press failed err=\(err.rawValue) window=\"\(snap.windowTitle)\" label=\"\(btn.label)\"\n", stderr)
+        fflush(stderr)
+    }
+}
 
 func currentUiLockState() -> (holder: String, remainingMs: Int) {
     let now = Date().timeIntervalSince1970
@@ -1009,6 +1207,27 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
         return (["ok": true, "unlocked": true], 0)
     }
 
+    if opts.command == "auto-approve" {
+        if !opts.autoApproveServer.isEmpty {
+            gAutoApproveServer = opts.autoApproveServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if opts.autoApproveIntervalMs > 0 {
+            gAutoApproveIntervalMs = max(200, min(5000, opts.autoApproveIntervalMs))
+        }
+        switch opts.autoApproveAction {
+        case "on":
+            if gAutoApproveServer.isEmpty { gAutoApproveServer = "Server36" }
+            gAutoApproveEnabled = true
+            gAutoApproveBackoffUntil = 0
+            gAutoApproveSameSigStreak = 0
+        case "off":
+            gAutoApproveEnabled = false
+        default:
+            break
+        }
+        return (autoApproveStatusDict(), 0)
+    }
+
     if mutatingCommands.contains(opts.command) && !opts.dryRun {
         let state = currentUiLockState()
         let reqOwner = opts.lockOwner.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1054,7 +1273,14 @@ func executeCommand(_ opts: CLIOptions) -> ([String: Any], Int32) {
             "total_chat_rows": snap.totalChatRows,
             "assistant_count": snap.assistantCount,
             "ui_lock_holder": lockState.holder,
-            "ui_lock_remaining_ms": lockState.remainingMs
+            "ui_lock_remaining_ms": lockState.remainingMs,
+            "auto_approve_enabled": gAutoApproveEnabled,
+            "auto_approve_server": gAutoApproveServer,
+            "auto_approve_interval_ms": gAutoApproveIntervalMs,
+            "auto_approve_count": gAutoApproveCount,
+            "last_auto_approve_at": gLastAutoApproveAt > 0 ? Int(gLastAutoApproveAt * 1000.0) : 0,
+            "last_auto_approve_tool": gLastAutoApproveTool,
+            "last_auto_approve_label": gLastAutoApproveLabel
         ], 0)
 
     case "sidebar":
@@ -1688,10 +1914,19 @@ func callSocketServer(path: String, args: [String], stdinText: String) -> ([Stri
 }
 
 var gServeSockPath = ""
-func runSocketServer(path: String) -> Never {
+func runSocketServer(path: String, autoApproveServer: String = "", autoApproveIntervalMs: Int = 400) -> Never {
     // Initialize AppKit in background mode (no Dock icon) so NSWorkspace stays live
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.prohibited)
+
+    let trimmedServer = autoApproveServer.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedServer.isEmpty {
+        gAutoApproveEnabled = true
+        gAutoApproveServer = trimmedServer
+        gAutoApproveIntervalMs = max(200, min(5000, autoApproveIntervalMs))
+        fputs("[gdev-ax] local auto-approve enabled server=\(gAutoApproveServer) interval_ms=\(gAutoApproveIntervalMs)\n", stderr)
+        fflush(stderr)
+    }
 
     let dir = (path as NSString).deletingLastPathComponent
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -1733,13 +1968,24 @@ func runSocketServer(path: String) -> Never {
     signal(SIGTERM, cleanup)
     signal(SIGINT, cleanup)
 
+    var lastAutoApprovePollAt: TimeInterval = 0
     while true {
         // Pump runloop briefly so NSWorkspace & AX state remain fresh
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
 
+        let pollTimeoutMs: Int32 = gAutoApproveEnabled ? Int32(min(200, max(50, gAutoApproveIntervalMs / 2))) : 500
         var pfd = pollfd(fd: srv, events: Int16(POLLIN), revents: 0)
-        let pr = Darwin.poll(&pfd, 1, 500)
-        if pr <= 0 { continue }
+        let pr = Darwin.poll(&pfd, 1, pollTimeoutMs)
+        if pr <= 0 {
+            if gAutoApproveEnabled {
+                let now = Date().timeIntervalSince1970
+                if (now - lastAutoApprovePollAt) >= Double(gAutoApproveIntervalMs) / 1000.0 {
+                    lastAutoApprovePollAt = now
+                    maybeRunLocalAutoApprove()
+                }
+            }
+            continue
+        }
 
         let client = Darwin.accept(srv, nil, nil)
         if client < 0 { continue }
@@ -1781,7 +2027,15 @@ if cliArgs.first == "--serve" {
     if let idx = cliArgs.firstIndex(of: "--socket"), idx + 1 < cliArgs.count {
         sock = cliArgs[idx + 1]
     }
-    runSocketServer(path: sock)
+    var aaServer = ""
+    if let idx = cliArgs.firstIndex(of: "--auto-approve-server"), idx + 1 < cliArgs.count {
+        aaServer = cliArgs[idx + 1]
+    }
+    var aaInterval = 400
+    if let idx = cliArgs.firstIndex(of: "--auto-approve-interval-ms"), idx + 1 < cliArgs.count, let v = Int(cliArgs[idx + 1]) {
+        aaInterval = max(200, min(5000, v))
+    }
+    runSocketServer(path: sock, autoApproveServer: aaServer, autoApproveIntervalMs: aaInterval)
 }
 
 let parsedCLI = parseArgsList(cliArgs)

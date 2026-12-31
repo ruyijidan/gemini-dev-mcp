@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -84,6 +85,38 @@ interface SessionEntry {
   inFlight: number;
   grantId?: string;
   clientId: string;
+}
+
+interface PersistedSessionRecord {
+  sessionId: string;
+  grantId?: string;
+  clientId: string;
+  protocolVersion: string;
+  clientInfo?: { name: string; version: string };
+  lastSeen: number;
+}
+
+const MAX_PERSISTED_SESSIONS = 200;
+const PERSIST_TOUCH_INTERVAL_MS = 60_000;
+
+function extractInitializeParams(body: unknown): { protocolVersion: string; clientInfo?: { name: string; version: string } } {
+  const msgs = Array.isArray(body) ? body : [body];
+  for (const m of msgs) {
+    if (isInitializeRequest(m) && typeof m === "object" && m !== null) {
+      const p = (m as { params?: Record<string, unknown> }).params;
+      const pv = typeof p?.protocolVersion === "string" && p.protocolVersion.trim()
+        ? p.protocolVersion.trim().slice(0, 64)
+        : "2025-03-26";
+      const ci = typeof p?.clientInfo === "object" && p?.clientInfo !== null
+        ? (p.clientInfo as Record<string, unknown>)
+        : null;
+      const clientInfo = ci && typeof ci.name === "string" && typeof ci.version === "string"
+        ? { name: ci.name.slice(0, 128), version: ci.version.slice(0, 64) }
+        : undefined;
+      return { protocolVersion: pv, clientInfo };
+    }
+  }
+  return { protocolVersion: "2025-03-26" };
 }
 
 function readAuditEntries(auditLogPath: string, opts: { grant?: string; client?: string; limit: number }): Record<string, unknown>[] {
@@ -224,6 +257,200 @@ export function createBridge(cfg: BridgeConfig) {
     [`/${cfg.pathSecret}/icon-64.png`, STATIC_ASSETS.icon64],
   ]);
   const sessions = new Map<string, SessionEntry>();
+  const persistedSessionsPath = path.join(cfg.dataDir, "mcp_sessions.json");
+  const persistedSessions = new Map<string, PersistedSessionRecord>();
+  const rehydrating = new Map<string, Promise<SessionEntry>>();
+  const sessionTtlMs = cfg.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
+  let lastPersistWriteAt = 0;
+
+  const savePersistedSessions = () => {
+    try {
+      fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
+      const items = [...persistedSessions.values()]
+        .filter((r) => now() - r.lastSeen <= sessionTtlMs)
+        .sort((a, b) => b.lastSeen - a.lastSeen)
+        .slice(0, MAX_PERSISTED_SESSIONS);
+      persistedSessions.clear();
+      for (const item of items) persistedSessions.set(item.sessionId, item);
+      const tmpPath = `${persistedSessionsPath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
+      fs.writeFileSync(tmpPath, JSON.stringify({ sessions: items }, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmpPath, persistedSessionsPath);
+      lastPersistWriteAt = now();
+    } catch (err) {
+      console.error("persist sessions error:", err);
+    }
+  };
+
+  const loadPersistedSessions = () => {
+    try {
+      const raw = fs.readFileSync(persistedSessionsPath, "utf8");
+      const parsed = JSON.parse(raw) as { sessions?: unknown[] };
+      if (!Array.isArray(parsed?.sessions)) return;
+      const curNow = now();
+      let pruned = false;
+      for (const item of parsed.sessions) {
+        if (typeof item !== "object" || item === null) continue;
+        const r = item as Record<string, unknown>;
+        if (typeof r.sessionId !== "string" || !r.sessionId || typeof r.clientId !== "string" || !r.clientId || typeof r.lastSeen !== "number") {
+          pruned = true;
+          continue;
+        }
+        const grantId = typeof r.grantId === "string" && r.grantId ? r.grantId : undefined;
+        if (curNow - r.lastSeen > sessionTtlMs) {
+          pruned = true;
+          continue;
+        }
+        if (grantId && oauth.getGrant(grantId)?.status !== "active") {
+          pruned = true;
+          continue;
+        }
+        const ci = typeof r.clientInfo === "object" && r.clientInfo !== null ? (r.clientInfo as Record<string, unknown>) : null;
+        persistedSessions.set(r.sessionId, {
+          sessionId: r.sessionId,
+          grantId,
+          clientId: r.clientId,
+          protocolVersion: typeof r.protocolVersion === "string" && r.protocolVersion ? r.protocolVersion : "2025-03-26",
+          clientInfo: ci && typeof ci.name === "string" && typeof ci.version === "string" ? { name: ci.name, version: ci.version } : undefined,
+          lastSeen: r.lastSeen,
+        });
+      }
+      if (pruned) savePersistedSessions();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        console.error("load persisted sessions error:", err);
+      }
+    }
+  };
+  loadPersistedSessions();
+
+  const touchPersistedSession = (sid: string | undefined, force = false) => {
+    if (!sid) return;
+    const rec = persistedSessions.get(sid);
+    if (!rec) return;
+    rec.lastSeen = now();
+    if (force || now() - lastPersistWriteAt >= PERSIST_TOUCH_INTERVAL_MS) {
+      savePersistedSessions();
+    }
+  };
+
+  const deletePersistedSession = (sid: string | undefined) => {
+    if (!sid) return;
+    if (persistedSessions.delete(sid)) savePersistedSessions();
+  };
+
+  const createMcpServerForBridge = () =>
+    createMcpServer({
+      root,
+      roots,
+      jobs,
+      pushPrefixes,
+      backupDir,
+      icons: serverIcons,
+      serverName: cfg.serverName,
+      enableShellExec: Boolean(cfg.enableShellExec),
+      trustedOperatorAnnotations: Boolean(cfg.trustedOperatorAnnotations),
+      trustedOperatorReadOnlyAnnotations: Boolean(cfg.trustedOperatorReadOnlyAnnotations),
+      enableReadImage: Boolean(cfg.enableReadImage ?? cfg.enableShellExec),
+      enableEgoBrowser: Boolean(cfg.enableEgoBrowser),
+      allowedAbsImageDirs: cfg.allowedAbsImageDirs,
+      shellExtraPath: cfg.shellExtraPath,
+      shellBlockedPaths: cfg.shellBlockedPaths,
+      egoBin: cfg.egoBin,
+      egoFileBin: cfg.egoFileBin,
+      egoStageDirs: cfg.egoStageDirs,
+    });
+
+  async function synthTransportPost(transport: StreamableHTTPServerTransport, body: unknown, extraHeaders: Record<string, string> = {}) {
+    const raw = JSON.stringify(body);
+    const sock = new Socket();
+    try {
+      const req = new http.IncomingMessage(sock);
+      req.method = "POST";
+      req.url = "/mcp";
+      const hdrs: Record<string, string> = {
+        host: "127.0.0.1",
+        "content-type": "application/json",
+        "content-length": String(Buffer.byteLength(raw)),
+        accept: "application/json, text/event-stream",
+        ...extraHeaders,
+      };
+      req.headers = hdrs;
+      req.rawHeaders = Object.entries(hdrs).flat();
+      req.push(Buffer.from(raw));
+      req.push(null);
+      const res = new http.ServerResponse(req);
+      res.write = (() => true) as unknown as typeof res.write;
+      res.end = ((() => { res.emit("finish"); return res; }) as unknown) as typeof res.end;
+      await transport.handleRequest(req, res, body);
+      return res.statusCode;
+    } finally {
+      sock.destroy();
+    }
+  }
+
+  async function rehydrateSession(rec: PersistedSessionRecord): Promise<SessionEntry> {
+    const existing = sessions.get(rec.sessionId);
+    if (existing) return existing;
+    const inflight = rehydrating.get(rec.sessionId);
+    if (inflight) return inflight;
+
+    const p = (async () => {
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => rec.sessionId,
+        enableJsonResponse: true,
+        keepAliveMs: SSE_KEEPALIVE_MS,
+      });
+      transport.onclose = () => {
+        if (transport.sessionId) sessions.delete(transport.sessionId);
+      };
+      const server = createMcpServerForBridge();
+      await server.connect(transport);
+      const initStatus = await synthTransportPost(transport, {
+        jsonrpc: "2.0",
+        id: "__airlock_rehydrate_init",
+        method: "initialize",
+        params: {
+          protocolVersion: rec.protocolVersion || "2025-03-26",
+          capabilities: {},
+          clientInfo: rec.clientInfo ?? { name: "rehydrated-client", version: "1.0" },
+        },
+      });
+      if (initStatus !== 200 || transport.sessionId !== rec.sessionId) {
+        await transport.close().catch(() => undefined);
+        throw new Error(`session rehydration init failed (${initStatus})`);
+      }
+      await synthTransportPost(
+        transport,
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { "mcp-session-id": rec.sessionId },
+      );
+      const ts = now();
+      const entry: SessionEntry = {
+        transport,
+        lastSeen: ts,
+        inFlight: 0,
+        grantId: rec.grantId,
+        clientId: rec.clientId,
+      };
+      sessions.set(rec.sessionId, entry);
+      rec.lastSeen = ts;
+      appendAudit({
+        event: "mcp.session_rehydrated",
+        clientId: rec.clientId.slice(0, 200),
+        client: oauth.clientLabel(rec.clientId).slice(0, 200),
+        ...(rec.grantId ? { grantId: rec.grantId.slice(0, 200) } : {}),
+        sessionId: rec.sessionId.slice(0, 8),
+      });
+      return entry;
+    })();
+
+    rehydrating.set(rec.sessionId, p);
+    try {
+      return await p;
+    } finally {
+      rehydrating.delete(rec.sessionId);
+    }
+  }
 
   const countActiveSessions = (grantId: string): number => {
     let n = 0;
@@ -244,6 +471,14 @@ export function createBridge(cfg: BridgeConfig) {
         closedSessions++;
         await entry.transport.close().catch(() => undefined);
       }
+      let removedPersisted = false;
+      for (const [sid, rec] of persistedSessions) {
+        if (rec.grantId === grantId) {
+          persistedSessions.delete(sid);
+          removedPersisted = true;
+        }
+      }
+      if (removedPersisted) savePersistedSessions();
     }
     if (result.revoked && result.grant) {
       appendAudit({
@@ -268,14 +503,25 @@ export function createBridge(cfg: BridgeConfig) {
   };
   runHousekeeping();
 
-  const sessionTtlMs = cfg.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
   const sweep = setInterval(() => {
+    const curNow = now();
+    let changedPersisted = false;
     for (const [id, s] of sessions) {
-      if (s.inFlight === 0 && now() - s.lastSeen > sessionTtlMs) {
+      if (s.inFlight === 0 && curNow - s.lastSeen > sessionTtlMs) {
         sessions.delete(id);
+        if (persistedSessions.delete(id)) changedPersisted = true;
         void s.transport.close();
       }
     }
+    for (const [id, rec] of persistedSessions) {
+      const active = sessions.get(id);
+      if (active && active.inFlight > 0) continue;
+      if (curNow - rec.lastSeen > sessionTtlMs) {
+        persistedSessions.delete(id);
+        changedPersisted = true;
+      }
+    }
+    if (changedPersisted) savePersistedSessions();
   }, cfg.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
   sweep.unref();
 
@@ -309,13 +555,33 @@ export function createBridge(cfg: BridgeConfig) {
     }
     const sid = req.headers["mcp-session-id"];
     const sidStr = typeof sid === "string" ? sid : undefined;
-    const entry = sidStr ? sessions.get(sidStr) : undefined;
+    let entry = sidStr ? sessions.get(sidStr) : undefined;
     // 禁止跨授权复用其他 grant 的 mcp-session-id
     if (entry && (entry.grantId !== tokenRec.grantId || entry.clientId !== tokenRec.clientId)) {
       res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${oauth.metadataUrl}"`, "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "unauthorized" }));
       return;
     }
+
+    const resolvePersisted = async (): Promise<"ok" | "not_found" | "unauthorized"> => {
+      if (entry || !sidStr) return entry ? "ok" : "not_found";
+      const rec = persistedSessions.get(sidStr);
+      if (!rec) return "not_found";
+      if (now() - rec.lastSeen > sessionTtlMs) {
+        deletePersistedSession(sidStr);
+        return "not_found";
+      }
+      if (rec.grantId !== tokenRec.grantId || rec.clientId !== tokenRec.clientId) {
+        return "unauthorized";
+      }
+      if (rec.grantId && oauth.getGrant(rec.grantId)?.status !== "active") {
+        deletePersistedSession(sidStr);
+        return "unauthorized";
+      }
+      if (req.method === "DELETE") return "ok";
+      entry = await rehydrateSession(rec);
+      return "ok";
+    };
 
     if (req.method === "POST") {
       let body: unknown;
@@ -332,6 +598,14 @@ export function createBridge(cfg: BridgeConfig) {
       } else if (typeof body === "object" && body !== null) {
         auditRpc(tokenRec.clientId, tokenRec.grantId, sidStr, body as Record<string, unknown>);
       }
+      if (!entry && sidStr && !isInitializeRequest(body)) {
+        const state = await resolvePersisted();
+        if (state === "unauthorized") {
+          res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${oauth.metadataUrl}"`, "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+      }
       if (entry) {
         entry.inFlight++;
         entry.lastSeen = now();
@@ -340,9 +614,11 @@ export function createBridge(cfg: BridgeConfig) {
         } finally {
           entry.inFlight--;
           entry.lastSeen = now();
+          touchPersistedSession(entry.transport.sessionId ?? sidStr);
         }
       }
       if (isInitializeRequest(body)) {
+        const initMeta = extractInitializeParams(body);
         const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           enableJsonResponse: true,
@@ -352,13 +628,23 @@ export function createBridge(cfg: BridgeConfig) {
               void transport.close();
               return;
             }
-            sessions.set(id, { transport, lastSeen: now(), inFlight: 0, grantId: tokenRec.grantId, clientId: tokenRec.clientId });
+            const ts = now();
+            sessions.set(id, { transport, lastSeen: ts, inFlight: 0, grantId: tokenRec.grantId, clientId: tokenRec.clientId });
+            persistedSessions.set(id, {
+              sessionId: id,
+              grantId: tokenRec.grantId,
+              clientId: tokenRec.clientId,
+              protocolVersion: initMeta.protocolVersion,
+              clientInfo: initMeta.clientInfo,
+              lastSeen: ts,
+            });
+            savePersistedSessions();
           },
         });
         transport.onclose = () => {
           if (transport.sessionId) sessions.delete(transport.sessionId);
         };
-        const server = createMcpServer({ root, roots, jobs, pushPrefixes, backupDir, icons: serverIcons, serverName: cfg.serverName, enableShellExec: Boolean(cfg.enableShellExec), trustedOperatorAnnotations: Boolean(cfg.trustedOperatorAnnotations), trustedOperatorReadOnlyAnnotations: Boolean(cfg.trustedOperatorReadOnlyAnnotations), enableReadImage: Boolean(cfg.enableReadImage ?? cfg.enableShellExec), enableEgoBrowser: Boolean(cfg.enableEgoBrowser), allowedAbsImageDirs: cfg.allowedAbsImageDirs, shellExtraPath: cfg.shellExtraPath, shellBlockedPaths: cfg.shellBlockedPaths, egoBin: cfg.egoBin, egoFileBin: cfg.egoFileBin, egoStageDirs: cfg.egoStageDirs });
+        const server = createMcpServerForBridge();
         await server.connect(transport);
         return transport.handleRequest(req, res, body);
       }
@@ -367,8 +653,23 @@ export function createBridge(cfg: BridgeConfig) {
     }
 
     if (!sidStr) return rpcError(res, 400, "Missing mcp-session-id");
+    if (!entry) {
+      const state = await resolvePersisted();
+      if (state === "unauthorized") {
+        res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${oauth.metadataUrl}"`, "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      if (state === "not_found") return rpcError(res, 404, "Session not found", -32001);
+      if (req.method === "DELETE") {
+        deletePersistedSession(sidStr);
+        res.writeHead(200).end();
+        return;
+      }
+    }
     if (!entry) return rpcError(res, 404, "Session not found", -32001);
     entry.lastSeen = now();
+    touchPersistedSession(sidStr);
     if (req.method === "GET") {
       // Replace any half-open standalone SSE stream on reconnect instead of returning 409 Conflict.
       if ((req.headers.accept ?? "").includes("text/event-stream")) {
@@ -379,6 +680,7 @@ export function createBridge(cfg: BridgeConfig) {
     if (req.method === "DELETE") {
       await entry.transport.handleRequest(req, res);
       sessions.delete(sidStr);
+      deletePersistedSession(sidStr);
       return;
     }
     res.writeHead(405).end();
@@ -529,6 +831,11 @@ export function createBridge(cfg: BridgeConfig) {
     close: async () => {
       clearInterval(sweep);
       clearInterval(housekeeping);
+      for (const [id, s] of sessions) {
+        const rec = persistedSessions.get(id);
+        if (rec) rec.lastSeen = Math.max(rec.lastSeen, s.lastSeen);
+      }
+      if (persistedSessions.size > 0) savePersistedSessions();
       await jobs.stopAll();
       for (const s of sessions.values()) await s.transport.close();
       sessions.clear();
