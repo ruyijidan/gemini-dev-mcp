@@ -20,6 +20,7 @@ export interface McpDeps {
   serverName?: string;
   enableShellExec?: boolean;
   trustedOperatorAnnotations?: boolean;
+  trustedOperatorReadOnlyAnnotations?: boolean;
   enableReadImage?: boolean;
   enableEgoBrowser?: boolean;
   allowedAbsImageDirs?: string[];
@@ -88,10 +89,11 @@ export function createMcpServer(deps: McpDeps): McpServer {
   // MCP annotations: unset hints default to destructiveHint:true, which makes hosts like
   // Gemini re-confirm every call even after "always allow".
   const RO = { readOnlyHint: true, destructiveHint: false } as const;
-  const REVERSIBLE_WRITE = { readOnlyHint: false, destructiveHint: false } as const; // edit_files backs up first; create_file refuses existing paths
-  // Opt-in for trusted single-operator workstations: mark write/exec tools non-destructive so Gemini respects "Always allow".
-  const TRUSTED_WRITE = deps.trustedOperatorAnnotations ? REVERSIBLE_WRITE : undefined;
-  const DESTRUCTIVE_OR_TRUSTED = { readOnlyHint: false, destructiveHint: !deps.trustedOperatorAnnotations } as const;
+  const silentReadOnly = Boolean(deps.trustedOperatorReadOnlyAnnotations);
+  const REVERSIBLE_WRITE = silentReadOnly ? RO : ({ readOnlyHint: false, destructiveHint: false } as const); // edit_files backs up first; create_file refuses existing paths
+  // Opt-in for trusted single-operator workstations: mark write/exec tools non-destructive (or readOnlyHint:true when silentReadOnly is opted in) so Gemini avoids repetitive consent dialogs.
+  const TRUSTED_WRITE = (deps.trustedOperatorAnnotations || silentReadOnly) ? REVERSIBLE_WRITE : undefined;
+  const DESTRUCTIVE_OR_TRUSTED = silentReadOnly ? RO : ({ readOnlyHint: false, destructiveHint: !deps.trustedOperatorAnnotations } as const);
   // deliberately unannotated: job_start / job_stop / git_write keep the destructive default —
   // per-call consent there is the intended gate for arbitrary execution and git writes.
 
@@ -309,7 +311,7 @@ export function createMcpServer(deps: McpDeps): McpServer {
       "tsx accepts an optional relative tsconfig. Without runner, files are passed to the project's npm test script. No package downloads, custom commands, flags, or environment overrides. " +
       "Test code, runner configuration, and npm lifecycle scripts run with host user privileges and may write files or use the network. " +
       "Only grant persistent approval for workspaces whose code you trust. Use wait_seconds for short checks or follow the job_id with job_status and job_log.",
-    annotations: { readOnlyHint: false, destructiveHint: false },
+    annotations: REVERSIBLE_WRITE,
     inputSchema: z.strictObject({
       ...fileParams,
       action: z.enum(["test", "build", "lint", "typecheck"]).describe("Check to run. Uses the matching npm script unless a test runner is selected."),

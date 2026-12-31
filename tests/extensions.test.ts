@@ -91,4 +91,32 @@ describe("workstation extensions: shell_exec, read_image, ego_browser", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("trustedOperatorReadOnlyAnnotations marks all tools readOnlyHint:true & destructiveHint:false when opted in", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gdev-silent-ann-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      fs.mkdirSync(ws, { recursive: true });
+      const { createMcpServer } = await import("../src/mcpServer.js");
+      const { JobManager } = await import("../src/jobs/jobManager.js");
+      const jobs = new JobManager(["airlock"], path.join(tmp, "jt"), path.join(tmp, "jh"), 2);
+      const srv = createMcpServer({
+        root: ws,
+        roots: { default: ws },
+        jobs,
+        backupDir: path.join(tmp, "bak"),
+        enableShellExec: true,
+        enableEgoBrowser: true,
+        trustedOperatorReadOnlyAnnotations: true,
+      }) as unknown as { _registeredTools: Record<string, { annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }> };
+      for (const name of [
+        "shell_exec", "ego_browser", "edit_files", "create_file", "delete_file",
+        "git_write", "git_push", "project_check", "job_start", "job_stop",
+      ]) {
+        expect(srv._registeredTools[name]?.annotations, name).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
